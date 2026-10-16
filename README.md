@@ -1,0 +1,62 @@
+# PDV Platform
+
+Sistema modular de frente de caixa desktop com base fiscal brasileira e preparação para integrações.
+
+## Estado atual
+
+O aplicativo Windows já opera vendas, caixa, estoque, clientes, fornecedores, entradas por NF-e,
+devoluções, pagamentos avulsos/TEF de homologação, impressão, relatórios e administração de
+usuários. Os itens vendidos preservam um snapshot tributário imutável. Cada instalação possui
+empresa, licença e dados isolados, além de backup local automático criptografado.
+
+O módulo fiscal local também calcula ICMS-ST, FCP, DIFAL, redução de base e campos configuráveis de
+IBS/CBS/Imposto Seletivo, seleciona CFOP interno ou interestadual pela UF do cliente e cria uma fila
+de rascunhos XML. Esses rascunhos não são documentos autorizados. O roteiro de integração está em
+[`fiscal-go-live.md`](fiscal-go-live.md).
+
+Emissão, assinatura e transmissão de NFC-e/NF-e para a SEFAZ continuam planejadas para a etapa de
+integrações externas; os comprovantes atuais são não fiscais.
+
+## Requisitos locais
+
+- Node.js 24 ou superior
+- npm 11 ou superior
+- PostgreSQL será usado na futura operação central/sincronizada; o desktop funciona hoje com SQLite
+
+## Comandos
+
+```bash
+npm install
+npm run dev
+npm test
+npm run typecheck
+npm run build
+```
+
+Para executar como aplicativo desktop durante o desenvolvimento:
+
+```bash
+npm run desktop
+```
+
+Para gerar o executavel portatil do Windows:
+
+```bash
+npm run build:desktop
+```
+
+O arquivo final sera criado na pasta `release`.
+
+Com a API e o frontend em execução de desenvolvimento:
+
+- Interface: `http://localhost:5174`
+- API: `http://localhost:3000/api/v1/health`
+
+## Organização
+
+- `apps/api`: API REST e orquestracao dos dominios.
+- `apps/web`: SPA do PDV orientada por teclado.
+- `apps/desktop`: aplicativo Electron, banco local, segurança, impressão e backups.
+- `packages`: contratos e bibliotecas compartilhadas, quando surgirem casos reais de reuso.
+- `docs/architecture`: decisoes arquiteturais versionadas.
+- `docs/roadmap`: escopo e criterios de aceite de cada incremento.

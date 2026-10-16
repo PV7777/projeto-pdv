@@ -1,0 +1,10 @@
+{
+  "name": "@pdv/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Casca desktop segura da plataforma PDV.",
+  "scripts": {
+    "test": "node --test test/*.spec.cjs",
+    "typecheck": "node --check main.cjs && node --check preload.cjs"
+  }
+}
