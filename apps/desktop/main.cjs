@@ -803,7 +803,9 @@ function registerPdvHandlers() {
     'pdv:create-product': requireLicensedPermission('PRODUCT_MANAGE', (input) =>
       pdvDatabase.createProduct(input, currentUser),
     ),
-    'pdv:export-product-labels': requirePermission('PRODUCT_MANAGE', async (input) => {
+    'pdv:export-product-labels': requireUser(async (input) => {
+      if (!hasPermission('PRODUCT_MANAGE') && !hasPermission('POS_SALE'))
+        throw new Error('Seu perfil não possui permissão para gerar etiquetas.');
       const product = pdvDatabase.getSnapshot().products.find((item) => item.id === input?.productId);
       if (!product) throw new Error('Produto não encontrado.');
       const quantity = Number(input?.quantity);
@@ -958,7 +960,7 @@ function registerPdvHandlers() {
     'pdv:reset-user-two-factor': requireAdmin((input) =>
       pdvDatabase.resetUserTwoFactor(input, currentUser),
     ),
-    'pdv:activate-license': requireAdmin(async (input) => {
+    'pdv:activate-license': requireUser(async (input) => {
       const identity = pdvDatabase.getLicenseIdentity(currentUser);
       const state = await licenseManager.activate(String(input.licenseKey ?? ''), identity);
       return pdvDatabase.applyCommercialLicense(state.entitlement, currentUser);

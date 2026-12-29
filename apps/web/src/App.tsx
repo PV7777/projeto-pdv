@@ -53,6 +53,7 @@ type View =
   | 'audit'
   | 'operators'
   | 'company'
+  | 'license'
   | 'printing'
   | 'payments'
   | 'reports'
@@ -944,6 +945,7 @@ const navigation = [
     group: 'Sistema',
     permission: 'COMPANY_MANAGE' as Permission,
   },
+  { id: 'license' as const, label: 'Licença', icon: KeyRound, group: 'Sistema' },
   {
     id: 'printing' as const,
     label: 'Impressão',
@@ -2592,7 +2594,8 @@ export function App() {
               (item) =>
                 item.group === group &&
                 (!('admin' in item) || currentUser?.role === 'ADMIN') &&
-                (!('permission' in item) || can(item.permission!)),
+                (!('permission' in item) || can(item.permission!) ||
+                  (item.id === 'products' && can('POS_SALE'))),
             );
             if (!items.length) return null;
             return (
@@ -2799,6 +2802,11 @@ export function App() {
                         <span><strong>{p.name}</strong><small>{p.sku} · {p.tracksInventory ? `Estoque ${p.stock} ${p.unit}` : 'Sem controle de estoque'}</small></span>
                         <b>{money(p.price)}</b>
                       </button>
+                      {p.barcode && <button className="catalog-label-button" type="button"
+                        aria-label={`Gerar etiquetas de ${p.name}`}
+                        onClick={() => { setSelectedProduct(p); setDialog('product-labels'); }}>
+                        Etiquetas
+                      </button>}
                       <button className="favorite-toggle" type="button" aria-label={`${favorites.includes(p.id) ? 'Remover' : 'Adicionar'} ${p.name} dos favoritos`} onClick={() => toggleFavorite(p.id)}>{favorites.includes(p.id) ? '★' : '☆'}</button>
                     </div>
                   ))}
@@ -2939,13 +2947,16 @@ export function App() {
             </aside>
           </section>
         )}
-        {view === 'products' && can('PRODUCT_MANAGE') && (
+        {view === 'products' && (can('PRODUCT_MANAGE') || can('POS_SALE')) && (
           <Page
-            title="Cadastro de produtos"
-            description="Produtos ficam disponíveis no PDV assim que são cadastrados."
-            action="Novo produto"
-            onAction={() => setDialog('product')}
+            title={can('PRODUCT_MANAGE') ? 'Cadastro de produtos' : 'Produtos e etiquetas'}
+            description={can('PRODUCT_MANAGE')
+              ? 'Produtos ficam disponíveis no PDV assim que são cadastrados.'
+              : 'Consulte os produtos e gere etiquetas para impressão.'}
+            action={can('PRODUCT_MANAGE') ? 'Novo produto' : undefined}
+            onAction={can('PRODUCT_MANAGE') ? () => setDialog('product') : undefined}
           >
+            {can('PRODUCT_MANAGE') && (<>
             <form className="product-scan-form" onSubmit={(event) => {
               event.preventDefault();
               const code = productScan.trim();
@@ -2971,13 +2982,15 @@ export function App() {
               <Metric label="Abaixo do mínimo" value={String(inventorySummary.lowStock)} />
               <Metric label="Valor em estoque" value={money(inventorySummary.value)} />
             </div>
+            </>)}
             <ProductTable
               products={snapshot.products}
-              editAction={(product) => {
+              showCost={can('PRODUCT_MANAGE')}
+              editAction={can('PRODUCT_MANAGE') ? (product) => {
                 setSelectedProduct(product);
                 setDialog('edit-product');
-              }}
-              activeAction={(product) => void toggleProductActive(product)}
+              } : undefined}
+              activeAction={can('PRODUCT_MANAGE') ? (product) => void toggleProductActive(product) : undefined}
               labelAction={(product) => { setSelectedProduct(product); setDialog('product-labels'); }}
             />
           </Page>
@@ -4279,6 +4292,26 @@ export function App() {
                 text="As próximas alterações administrativas aparecerão aqui."
               />
             )}
+          </Page>
+        )}
+        {view === 'license' && (
+          <Page title="Licença" description="Consulte a ativação desta instalação ou aplique um código de renovação.">
+            <section className="protection-panel" aria-label="Licença da instalação">
+              <div className="protection-heading"><ShieldCheck size={26} /><h3>Licença da instalação</h3></div>
+              <div className="protection-grid">
+                <div><small>EMPRESA</small><strong>{currentUser?.organizationCode}</strong></div>
+                <div><small>ESTADO</small><strong>{String(snapshot.company.licenseStatus || 'NÃO ATIVADA')}</strong>
+                  <span>{String(snapshot.company.licenseReason || '')}</span></div>
+                <div><small>VALIDADE</small><strong>{snapshot.company.licenseExpiresAt
+                  ? dateTime(String(snapshot.company.licenseExpiresAt)) : '—'}</strong></div>
+                <div><small>INSTALAÇÃO</small><strong className="technical-id">{currentUser?.installationId}</strong></div>
+              </div>
+              <form className="license-form" onSubmit={submitLicense}>
+                <label>Chave de licença<input name="licenseKey" required autoComplete="off"
+                  placeholder="XXXXX-XXXXX-XXXXX-XXXXX" /></label>
+                <button className="primary compact" type="submit">Ativar ou renovar</button>
+              </form>
+            </section>
           </Page>
         )}
         {view === 'company' && can('COMPANY_MANAGE') && (
@@ -5773,12 +5806,14 @@ function Empty({
 }
 function ProductTable({
   products,
+  showCost = true,
   stockAction,
   editAction,
   activeAction,
   labelAction,
 }: {
   products: Product[];
+  showCost?: boolean;
   stockAction?: (p: Product) => void;
   editAction?: (p: Product) => void;
   activeAction?: (p: Product) => void;
@@ -5789,7 +5824,7 @@ function ProductTable({
       <div className="data-header">
         <span>Produto</span>
         <span>Tipo / código</span>
-        <span>Preço / margem</span>
+        <span>{showCost ? 'Preço / margem' : 'Preço'}</span>
         <span>Estoque</span>
         <span>Ações</span>
       </div>
@@ -5810,9 +5845,9 @@ function ProductTable({
           </span>
           <span>
             <b>{money(p.price)}</b>
-            <small>
+            {showCost && <small>
               Custo {money(p.cost)} · Margem {p.margin.toLocaleString('pt-BR')}%
-            </small>
+            </small>}
           </span>
           <span>
             {p.tracksInventory ? (

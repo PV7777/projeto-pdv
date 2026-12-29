@@ -15,7 +15,20 @@ test('operador de caixa pode consultar a licença da própria empresa ao entrar'
     database.createUser({ name: 'Caixa', username: 'caixa', password: 'Caixa@123', role: 'CASHIER' }, admin);
     const cashier = database.authenticate({ username: 'caixa', password: 'Caixa@123' });
     assert.equal(cashier.role, 'CASHIER');
+    assert.ok(cashier.permissions.includes('POS_SALE'));
+    assert.ok(cashier.permissions.includes('CUSTOMER_MANAGE'));
+    assert.ok(!cashier.permissions.includes('PRODUCT_MANAGE'));
     assert.equal(database.getLicenseIdentity(cashier).organizationCode, admin.organizationCode);
+    const expiresAt = new Date(Date.now() + 86_400_000).toISOString();
+    const snapshot = database.applyCommercialLicense({
+      organizationCode: admin.organizationCode,
+      installationId: admin.installationId,
+      licenseId: 'cashier-test-license',
+      plan: 'STARTER',
+      expiresAt,
+    }, cashier);
+    assert.equal(snapshot.company.licenseStatus, 'ACTIVE');
+    assert.equal(snapshot.company.licenseExpiresAt, expiresAt);
   } finally {
     database.close();
     rmSync(directory, { recursive: true, force: true });

@@ -2514,7 +2514,10 @@ function createPdvDatabase(filename, options = {}) {
   }
 
   function applyCommercialLicense(entitlement, actor) {
-    const organization = organizationForActor(actor);
+    const identity = getLicenseIdentity(actor);
+    const organization = database
+      .prepare('SELECT * FROM organizations WHERE id = ?')
+      .get(identity.organizationId);
     if (
       entitlement.organizationCode !== organization.code ||
       entitlement.installationId !== organization.installation_id
