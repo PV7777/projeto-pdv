@@ -460,6 +460,15 @@ declare global {
       savePromotion(input: { id?: string; name: string; scope: 'PRODUCT' | 'CATEGORY'; target: string; rate: string; startsOn: string; endsOn: string; active?: boolean }): Promise<Snapshot>;
       saveLoyaltySettings(input: { earnRate: string }): Promise<Snapshot>;
       quoteSale(input: { items: { productId: string; quantity: string; discount: string }[]; customerId?: string; saleDiscount: string; redeemCashback: string }): Promise<{ total: string; promotionDiscount: string; cashbackBalance: string }>;
+      listQuotations(): Promise<{ id: string; number: number; status: 'PENDING' | 'DECLINED' | 'SOLD';
+        validUntil: string; customerName: string | null; total: string; expired: boolean }[]>;
+      getQuotation(input: { id: string }): Promise<{ id: string; number: number; status: string;
+        validUntil: string; customerId: string; saleDiscount: string; total: string;
+        items: { productId: string; quantity: string; discount: string; unitPrice: string }[] }>;
+      createQuotation(input: { customerId?: string; validUntil: string; notes: string;
+        saleDiscount: string; items: { productId: string; quantity: string; discount: string }[] }): Promise<{
+        id: string; number: number; total: string }>;
+      declineQuotation(input: { id: string }): Promise<unknown>;
       openCash(input: { operatorName: string; openingAmount: string }): Promise<Snapshot>;
       closeCash(input: { countedAmount: string }): Promise<{
         snapshot: Snapshot;
@@ -525,6 +534,7 @@ declare global {
       getCustomerHistory(input: { customerId: string }): Promise<{ number: number; completedAt: string; total: string; status: 'COMPLETED' | 'CANCELLED'; returnedTotal: string; items: { id: string; name: string; returnableQuantity: string }[] }[]>;
       finalizeSale(input: {
           operationId?: string;
+          quotationId?: string;
         items: { productId: string; quantity: string; discount: string }[];
         customerId?: string;
         saleDiscount: string;

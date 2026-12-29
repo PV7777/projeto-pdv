@@ -78,6 +78,38 @@ test('reenvio da mesma venda não duplica estoque, pagamento nem numeração', (
   }
 });
 
+test('orçamento persiste, exige validade e vira venda uma única vez', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'pdv-quotation-'));
+  const filename = path.join(directory, 'pdv.sqlite');
+  let database = createPdvDatabase(filename);
+  try {
+    const admin = database.bootstrapAdmin({ name: 'Admin', companyName: 'Empresa teste',
+      username: 'admin', password: 'Teste@123' });
+    const product = database.createProduct({ sku: 'QUOTE-1', barcode: '789000000778',
+      name: 'Produto teste', unit: 'UN', price: '10', stock: '2', itemType: 'RESALE',
+      tracksInventory: 'on', ncm: '19053100', cfop: '5102', taxCode: '102' }, admin).products[0];
+    const items = [{ productId: product.id, quantity: '1', discount: '0' }];
+    assert.throws(() => database.createQuotation({ items, validUntil: '2000-01-01' }, admin), /validade/);
+    const quote = database.createQuotation({ items, validUntil: '2099-12-31', notes: 'Cliente',
+      saleDiscount: '0' }, admin);
+    assert.equal(quote.total, '10.00');
+    assert.equal(database.getQuotation(quote.id).items[0].unitPrice, '10.00');
+    database.close();
+    database = createPdvDatabase(filename);
+    database.authenticate({ username: 'admin', password: 'Teste@123' });
+    assert.equal(database.listQuotations()[0].status, 'PENDING');
+    database.openCash({ operatorName: admin.name, openingAmount: '0' });
+    assert.throws(() => database.finalizeSale({ quotationId: quote.id,
+      items: [{ ...items[0], quantity: '2' }], saleDiscount: '0',
+      payments: [{ method: 'CASH', amount: '20' }] }), /itens do orçamento/);
+    database.finalizeSale({ quotationId: quote.id, items, saleDiscount: '0',
+      payments: [{ method: 'CASH', amount: '10' }] });
+    assert.equal(database.listQuotations()[0].status, 'SOLD');
+    assert.throws(() => database.finalizeSale({ quotationId: quote.id, items,
+      saleDiscount: '0', payments: [{ method: 'CASH', amount: '10' }] }), /não está mais pendente/);
+  } finally { database.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
 test('promoções locais e cashback conciliam venda, resgate, devolução e cancelamento', () => {
   const directory = mkdtempSync(path.join(tmpdir(), 'pdv-commercial-'));
   const filename = path.join(directory, 'pdv.sqlite');

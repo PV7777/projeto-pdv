@@ -551,6 +551,8 @@ type Dialog =
   | 'cancel-sale'
   | 'suspend-sale'
   | 'suspended-sales'
+  | 'create-quotation'
+  | 'quotations'
   | 'return-sale'
   | 'discount'
   | 'item-discount'
@@ -1055,6 +1057,8 @@ export function App() {
   const [auditFilter, setAuditFilter] = useState('ALL');
   const searchRef = useRef<HTMLInputElement>(null);
   const saleOperationRef = useRef<string | null>(null);
+  const [quotations, setQuotations] = useState<Awaited<ReturnType<NonNullable<Window['pdvDesktop']>['listQuotations']>>>([]);
+  const [activeQuotationId, setActiveQuotationId] = useState<string | null>(null);
   const promotionFor = useCallback((product: Product) => {
     const today = new Date().toISOString().slice(0, 10);
     return snapshot.promotions.filter((p) => p.active && p.startsOn <= today && p.endsOn >= today &&
@@ -1316,6 +1320,7 @@ export function App() {
   }
   function resetCurrentSale() {
     saleOperationRef.current = null;
+    setActiveQuotationId(null);
     setCart([]);
     setCustomerId('');
     setSaleDiscount(0);
@@ -2286,6 +2291,58 @@ export function App() {
       showError(error);
     }
   }
+  async function submitQuotation(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const data = new FormData(event.currentTarget);
+    try {
+      const saved = await window.pdvDesktop!.createQuotation({
+        customerId: customerId || undefined,
+        validUntil: String(data.get('validUntil')),
+        notes: String(data.get('notes') ?? ''),
+        saleDiscount: saleDiscount.toFixed(2),
+        items: cart.map((item) => ({ productId: item.id, quantity: String(item.quantity),
+          discount: item.discount.toFixed(2) })),
+      });
+      resetCurrentSale();
+      setDialog(null);
+      setNotice({ kind: 'ok', text: `Orçamento #${saved.number} salvo. Total: ${money(saved.total)}.` });
+    } catch (error) { showError(error); }
+  }
+  async function showQuotations() {
+    try {
+      setQuotations(await window.pdvDesktop!.listQuotations());
+      setDialog('quotations');
+    } catch (error) { showError(error); }
+  }
+  async function loadQuotation(id: string) {
+    if (cart.length && !confirm('Substituir os itens atuais pelo orçamento?')) return;
+    try {
+      const quote = await window.pdvDesktop!.getQuotation({ id });
+      if (quote.status !== 'PENDING' || quote.validUntil < new Date().toISOString().slice(0, 10))
+        throw new Error('Este orçamento não está mais válido.');
+      const current = await window.pdvDesktop!.getSnapshot();
+      const items = quote.items.map((item) => {
+        const product = current.products.find((p) => p.id === item.productId && p.active);
+        if (!product) throw new Error(`Produto do orçamento indisponível: ${item.productId}.`);
+        if (product.price !== item.unitPrice)
+          throw new Error(`O preço de ${product.name} mudou. Crie um novo orçamento.`);
+        return { ...product, quantity: numberValue(item.quantity), discount: numberValue(item.discount) };
+      });
+      setSnapshot(current);
+      setCart(items);
+      setCustomerId(quote.customerId);
+      setSaleDiscount(numberValue(quote.saleDiscount));
+      setActiveQuotationId(id);
+      setDialog(null);
+      setNotice({ kind: 'ok', text: `Orçamento #${quote.number} carregado. Confira o total antes de receber.` });
+    } catch (error) { showError(error); }
+  }
+  async function declineQuotation(id: string) {
+    if (!confirm('Recusar este orçamento?')) return;
+    try { await window.pdvDesktop!.declineQuotation({ id });
+      setQuotations(await window.pdvDesktop!.listQuotations());
+    } catch (error) { showError(error); }
+  }
   async function resumeSuspendedSale(suspendedSaleId: string) {
     if (
       cart.length &&
@@ -2412,6 +2469,7 @@ export function App() {
     try {
       const result = await window.pdvDesktop!.finalizeSale({
         operationId: saleOperationRef.current,
+        quotationId: activeQuotationId || undefined,
         items: cart.map((i) => ({
           productId: i.id,
           quantity: String(i.quantity),
@@ -2768,6 +2826,12 @@ export function App() {
                 </button>
                 <button type="button" onClick={() => setDialog('suspended-sales')}>
                   <History size={15} /> Suspensas ({snapshot.suspendedSales.length})
+                </button>
+                <button type="button" disabled={!cart.length} onClick={() => setDialog('create-quotation')}>
+                  Salvar orçamento
+                </button>
+                <button type="button" onClick={() => void showQuotations()}>
+                  Orçamentos
                 </button>
               </div>
               <div className="cart">
@@ -5225,6 +5289,32 @@ export function App() {
               />
             </Form>
           )}
+          {dialog === 'create-quotation' && (
+            <Form onSubmit={submitQuotation} submit="Salvar orçamento">
+              <p className="selected">Preços e descontos serão registrados. O orçamento não reserva estoque.</p>
+              <Field name="validUntil" label="Válido até" type="date"
+                min={new Date().toISOString().slice(0, 10)} required />
+              <Field name="notes" label="Observações" required={false} maxLength={500} />
+            </Form>
+          )}
+          {dialog === 'quotations' && (
+            <div className="suspended-list">
+              {quotations.length ? quotations.map((quote) => (
+                <article key={quote.id} className="suspended-card">
+                  <div><strong>Orçamento #{quote.number} · {quote.status === 'PENDING'
+                    ? quote.expired ? 'Vencido' : 'Pendente'
+                    : quote.status === 'SOLD' ? 'Vendido' : 'Recusado'}</strong>
+                    <span>{quote.customerName || 'Consumidor não identificado'} · validade {quote.validUntil}</span>
+                  </div>
+                  <b>{money(quote.total)}</b>
+                  {quote.status === 'PENDING' && !quote.expired && <div className="suspended-card-actions">
+                    <button className="secondary" onClick={() => void loadQuotation(quote.id)}>Carregar no caixa</button>
+                    <button className="danger-outline" onClick={() => void declineQuotation(quote.id)}>Recusar</button>
+                  </div>}
+                </article>
+              )) : <Empty icon={History} title="Nenhum orçamento" text="Orçamentos salvos aparecerão aqui." />}
+            </div>
+          )}
           {dialog === 'suspended-sales' && (
             <div className="suspended-list">
               {snapshot.suspendedSales.length ? (
@@ -5480,6 +5570,8 @@ function dialogTitle(dialog: Exclude<Dialog, null>) {
     'cancel-sale': 'Cancelar venda',
     'suspend-sale': 'Suspender venda',
     'suspended-sales': 'Vendas suspensas',
+    'create-quotation': 'Novo orçamento',
+    quotations: 'Orçamentos',
     'return-sale': 'Troca ou devolução',
     discount: 'Desconto da venda',
     'item-discount': 'Desconto do item',

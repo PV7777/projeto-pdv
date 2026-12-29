@@ -420,6 +420,29 @@ function createPdvDatabase(filename, options = {}) {
       quantity_units INTEGER NOT NULL CHECK (quantity_units > 0),
       discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0)
     );
+    CREATE TABLE IF NOT EXISTS quotations (
+      id TEXT PRIMARY KEY,
+      organization_id TEXT NOT NULL,
+      number INTEGER NOT NULL,
+      customer_id TEXT REFERENCES customers(id),
+      status TEXT NOT NULL CHECK (status IN ('PENDING', 'DECLINED', 'SOLD')),
+      valid_until TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '',
+      discount_cents INTEGER NOT NULL DEFAULT 0,
+      total_cents INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      sold_at TEXT,
+      UNIQUE(organization_id, number)
+    );
+    CREATE TABLE IF NOT EXISTS quotation_items (
+      id TEXT PRIMARY KEY,
+      quotation_id TEXT NOT NULL REFERENCES quotations(id),
+      product_id TEXT NOT NULL REFERENCES products(id),
+      name TEXT NOT NULL,
+      quantity_units INTEGER NOT NULL,
+      unit_price_cents INTEGER NOT NULL,
+      discount_cents INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS sale_returns (
       id TEXT PRIMARY KEY,
       return_number INTEGER NOT NULL UNIQUE,
@@ -727,6 +750,7 @@ function createPdvDatabase(filename, options = {}) {
     UNIQUE(organization_id, operation_id, event_type)
   );
   CREATE INDEX IF NOT EXISTS sync_outbox_pending_idx ON sync_outbox(acknowledged_at, created_at);`);
+  ensureColumn('quotations', 'sold_sale_id', 'TEXT');
   ensureColumn('sync_outbox', 'attempt_count', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('sync_outbox', 'last_attempt_at', 'TEXT');
   ensureColumn('sync_outbox', 'next_attempt_at', 'TEXT');
@@ -2902,6 +2926,92 @@ function createPdvDatabase(filename, options = {}) {
     });
   }
 
+  function listQuotations() {
+    return database.prepare(`SELECT q.id, q.number, q.status, q.valid_until AS validUntil,
+      q.notes, q.total_cents AS totalCents, q.created_at AS createdAt,
+      c.name AS customerName FROM quotations q
+      LEFT JOIN customers c ON c.id = q.customer_id
+      WHERE q.organization_id = ? ORDER BY q.number DESC LIMIT 200`)
+      .all(activeOrganizationId).map((row) => ({ ...row, total: formatMoney(row.totalCents),
+        expired: row.status === 'PENDING' && row.validUntil < nowIso().slice(0, 10) }));
+  }
+
+  function createQuotation(input, actor) {
+    if (!Array.isArray(input.items) || !input.items.length)
+      throw new Error('Adicione ao menos um item ao orçamento.');
+    const validUntil = String(input.validUntil ?? '');
+    const validDate = new Date(`${validUntil}T00:00:00Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(validUntil) ||
+        !Number.isFinite(validDate.getTime()) ||
+        validDate.toISOString().slice(0, 10) !== validUntil ||
+        validUntil < nowIso().slice(0, 10))
+      throw new Error('Informe uma validade igual ou posterior a hoje.');
+    const notes = String(input.notes ?? '').trim();
+    if (notes.length > 500) throw new Error('Observações devem ter no máximo 500 caracteres.');
+    const customerId = String(input.customerId ?? '').trim() || null;
+    if (customerId && !database.prepare('SELECT id FROM customers WHERE id = ? AND organization_id = ?')
+      .get(customerId, activeOrganizationId)) throw new Error('Cliente não encontrado.');
+    return withTransaction(database, () => {
+      const items = input.items.map((item) => {
+        const product = database.prepare(`SELECT * FROM products
+          WHERE id = ? AND organization_id = ? AND active = 1`)
+          .get(item.productId, activeOrganizationId);
+        if (!product) throw new Error('Produto não encontrado ou inativo.');
+        const quantityUnits = quantityToUnits(item.quantity);
+        const discountCents = moneyToCents(item.discount ?? '0', 'Desconto do item');
+        const grossCents = Math.round(product.price_cents * quantityUnits / QUANTITY_SCALE);
+        if (discountCents > grossCents) throw new Error(`Desconto maior que o preço de ${product.name}.`);
+        const promotion = promotionFor(product, activePromotions());
+        const promotionCents = promotion
+          ? Math.round(grossCents * promotion.rate_basis / 10_000) : 0;
+        if (discountCents + promotionCents > grossCents)
+          throw new Error(`Os descontos superam o valor de ${product.name}.`);
+        return { product, quantityUnits, discountCents, promotionCents, grossCents };
+      });
+      const discountCents = moneyToCents(input.saleDiscount ?? '0', 'Desconto do orçamento');
+      const subtotal = items.reduce((sum, item) => sum + item.grossCents -
+        item.discountCents - item.promotionCents, 0);
+      if (discountCents > subtotal) throw new Error('Desconto maior que o total do orçamento.');
+      const id = randomUUID();
+      const number = database.prepare(`SELECT COALESCE(MAX(number), 0) + 1 AS next
+        FROM quotations WHERE organization_id = ?`).get(activeOrganizationId).next;
+      database.prepare(`INSERT INTO quotations
+        (id, organization_id, number, customer_id, status, valid_until, notes,
+         discount_cents, total_cents, created_at) VALUES (?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?)`)
+        .run(id, activeOrganizationId, number, customerId, validUntil, notes,
+          discountCents, subtotal - discountCents, nowIso());
+      const insert = database.prepare(`INSERT INTO quotation_items
+        (id, quotation_id, product_id, name, quantity_units, unit_price_cents, discount_cents)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`);
+      for (const item of items) insert.run(randomUUID(), id, item.product.id,
+        item.product.name, item.quantityUnits, item.product.price_cents, item.discountCents);
+      recordAudit(actor, 'QUOTATION_CREATED', 'QUOTATION', id, { number });
+      return { id, number, total: formatMoney(subtotal - discountCents) };
+    });
+  }
+
+  function getQuotation(id) {
+    const quote = database.prepare(`SELECT * FROM quotations WHERE id = ? AND organization_id = ?`)
+      .get(id, activeOrganizationId);
+    if (!quote) throw new Error('Orçamento não encontrado.');
+    const items = database.prepare(`SELECT product_id AS productId, name,
+      quantity_units AS quantityUnits, unit_price_cents AS unitPriceCents,
+      discount_cents AS discountCents FROM quotation_items WHERE quotation_id = ? ORDER BY rowid`)
+      .all(id).map((item) => ({ ...item, quantity: formatQuantity(item.quantityUnits),
+        unitPrice: formatMoney(item.unitPriceCents), discount: formatMoney(item.discountCents) }));
+    return { id: quote.id, number: quote.number, status: quote.status,
+      validUntil: quote.valid_until, customerId: quote.customer_id ?? '', notes: quote.notes,
+      saleDiscount: formatMoney(quote.discount_cents), total: formatMoney(quote.total_cents), items };
+  }
+
+  function declineQuotation(id, actor) {
+    const changed = database.prepare(`UPDATE quotations SET status = 'DECLINED'
+      WHERE id = ? AND organization_id = ? AND status = 'PENDING'`).run(id, activeOrganizationId).changes;
+    if (!changed) throw new Error('Orçamento pendente não encontrado.');
+    recordAudit(actor, 'QUOTATION_DECLINED', 'QUOTATION', id, {});
+    return listQuotations();
+  }
+
   function suspendSale(input) {
     const session = getOpenCash.get();
     if (!session) throw new Error('Abra o caixa antes de suspender uma venda.');
@@ -4391,6 +4501,27 @@ function createPdvDatabase(filename, options = {}) {
       throw new Error('Informe o pagamento.');
 
     return withTransaction(database, () => {
+      const quotationId = String(input.quotationId ?? '').trim();
+      if (quotationId) {
+        const quotation = database.prepare(`SELECT status, valid_until, customer_id,
+          discount_cents, total_cents FROM quotations
+          WHERE id = ? AND organization_id = ?`).get(quotationId, activeOrganizationId);
+        if (!quotation || quotation.status !== 'PENDING')
+          throw new Error('Orçamento não está mais pendente.');
+        if (quotation.valid_until < nowIso().slice(0, 10))
+          throw new Error('Orçamento vencido. Crie um novo antes de vender.');
+        if ((quotation.customer_id ?? '') !== (input.customerId ?? '') ||
+            quotation.discount_cents !== moneyToCents(input.saleDiscount ?? '0') ||
+            moneyToCents(input.redeemCashback ?? '0') !== 0)
+          throw new Error('Os dados do orçamento mudaram. Crie um novo orçamento.');
+        const quoteItems = database.prepare(`SELECT product_id, quantity_units, discount_cents
+          FROM quotation_items WHERE quotation_id = ? ORDER BY rowid`).all(quotationId);
+        if (quoteItems.length !== input.items.length || quoteItems.some((item, index) =>
+          item.product_id !== input.items[index].productId ||
+          item.quantity_units !== quantityToUnits(input.items[index].quantity) ||
+          item.discount_cents !== moneyToCents(input.items[index].discount ?? '0')))
+          throw new Error('Os itens do orçamento mudaram. Crie um novo orçamento.');
+      }
       const customer = input.customerId
         ? database
             .prepare('SELECT * FROM customers WHERE id = ? AND organization_id = ?')
@@ -4459,6 +4590,12 @@ function createPdvDatabase(filename, options = {}) {
           (customer && redeemedCents > Math.max(0, loyaltyBalance(customer.id))))
         throw new Error('Resgate de cashback excede o saldo disponível ou o valor da venda.');
       const totalCents = itemsTotal - saleDiscountCents - redeemedCents;
+      if (quotationId) {
+        const quotedTotal = database.prepare('SELECT total_cents FROM quotations WHERE id = ?')
+          .get(quotationId).total_cents;
+        if (totalCents !== quotedTotal)
+          throw new Error('O valor do orçamento mudou. Crie um novo orçamento.');
+      }
       let allocatedSaleDiscount = 0;
       const persistedItems = normalizedItems.map((item, index) => {
         const saleDiscountShare =
@@ -4870,6 +5007,9 @@ function createPdvDatabase(filename, options = {}) {
             amountCents: payment.amountCents, transactionId: payment.transactionId || null })) }),
         completedAt,
       );
+      if (quotationId) database.prepare(`UPDATE quotations SET status = 'SOLD',
+        sold_at = ?, sold_sale_id = ? WHERE id = ? AND organization_id = ?`)
+        .run(completedAt, saleId, quotationId, activeOrganizationId);
       return {
         snapshot: getSnapshot(),
         receipt: {
@@ -4990,6 +5130,10 @@ function createPdvDatabase(filename, options = {}) {
     cancelSale,
     finalizeSale,
     listPendingSyncEvents,
+    listQuotations,
+    createQuotation,
+    getQuotation,
+    declineQuotation,
     getSyncStatus,
     recordSyncFailure,
     acknowledgeSyncEvent,

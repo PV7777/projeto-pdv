@@ -9,6 +9,11 @@ devoluções, pagamentos avulsos/TEF de homologação, impressão, relatórios e
 usuários. Os itens vendidos preservam um snapshot tributário imutável. Cada instalação possui
 empresa, licença e dados isolados, além de backup local automático criptografado.
 
+O caixa também permite salvar orçamentos com validade e observações, consultar seu histórico,
+recusar propostas e carregar um orçamento pendente para venda. O valor é conferido novamente na
+finalização; mudanças de preço ou promoção exigem criar um novo orçamento. Orçamentos não
+reservam estoque.
+
 O módulo fiscal local também calcula ICMS-ST, FCP, DIFAL, redução de base e campos configuráveis de
 IBS/CBS/Imposto Seletivo, seleciona CFOP interno ou interestadual pela UF do cliente e cria uma fila
 de rascunhos XML. Esses rascunhos não são documentos autorizados. O roteiro de integração está em

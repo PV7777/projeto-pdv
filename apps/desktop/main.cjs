@@ -760,6 +760,12 @@ function registerPdvHandlers() {
     'pdv:save-promotion': requireLicensedAdmin((input) => pdvDatabase.savePromotion(input, currentUser)),
     'pdv:save-loyalty-settings': requireLicensedAdmin((input) => pdvDatabase.saveLoyaltySettings(input, currentUser)),
     'pdv:quote-sale': requireLicensedPermission('POS_SALE', (input) => pdvDatabase.quoteSale(input)),
+    'pdv:list-quotations': requirePermission('POS_SALE', () => pdvDatabase.listQuotations()),
+    'pdv:get-quotation': requirePermission('POS_SALE', (input) => pdvDatabase.getQuotation(input.id)),
+    'pdv:create-quotation': requireLicensedPermission('POS_SALE', (input) =>
+      pdvDatabase.createQuotation(input, currentUser)),
+    'pdv:decline-quotation': requireLicensedPermission('POS_SALE', (input) =>
+      pdvDatabase.declineQuotation(input.id, currentUser)),
     'pdv:open-cash': requireLicensedPermission('CASH_MANAGE', (input) =>
       pdvDatabase.openCash({ ...input, operatorName: currentUser.name }),
     ),
