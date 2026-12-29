@@ -469,6 +469,8 @@ declare global {
         saleDiscount: string; items: { productId: string; quantity: string; discount: string }[] }): Promise<{
         id: string; number: number; total: string }>;
       declineQuotation(input: { id: string }): Promise<unknown>;
+      exportProductLabels(input: { productId: string; quantity: number }): Promise<
+        { canceled: true } | { canceled: false; path: string }>;
       openCash(input: { operatorName: string; openingAmount: string }): Promise<Snapshot>;
       closeCash(input: { countedAmount: string }): Promise<{
         snapshot: Snapshot;

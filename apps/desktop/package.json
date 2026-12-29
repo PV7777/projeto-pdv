@@ -6,5 +6,8 @@
   "scripts": {
     "test": "node --test test/*.spec.cjs",
     "typecheck": "node --check main.cjs && node --check preload.cjs"
+  },
+  "dependencies": {
+    "bwip-js": "^4.11.4"
   }
 }

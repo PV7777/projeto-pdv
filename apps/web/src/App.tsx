@@ -1554,6 +1554,19 @@ export function App() {
       showError(error);
     }
   }
+  async function exportProductLabels(product: Product) {
+    const answer = prompt(`Quantas etiquetas para ${product.name}? (1 a 96)`, '24');
+    if (answer === null) return;
+    const quantity = Number(answer);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 96) {
+      setNotice({ kind: 'error', text: 'Informe de 1 a 96 etiquetas.' });
+      return;
+    }
+    try {
+      const result = await window.pdvDesktop!.exportProductLabels({ productId: product.id, quantity });
+      if (!result.canceled) setNotice({ kind: 'ok', text: `Etiquetas salvas em ${result.path}.` });
+    } catch (error) { showError(error); }
+  }
   async function submitStock(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
@@ -2953,6 +2966,7 @@ export function App() {
                 setDialog('edit-product');
               }}
               activeAction={(product) => void toggleProductActive(product)}
+              labelAction={(product) => void exportProductLabels(product)}
             />
           </Page>
         )}
@@ -5723,11 +5737,13 @@ function ProductTable({
   stockAction,
   editAction,
   activeAction,
+  labelAction,
 }: {
   products: Product[];
   stockAction?: (p: Product) => void;
   editAction?: (p: Product) => void;
   activeAction?: (p: Product) => void;
+  labelAction?: (p: Product) => void;
 }) {
   return products.length ? (
     <div className="data-table">
@@ -5775,6 +5791,8 @@ function ProductTable({
             )}
           </span>
           <div className="product-actions">
+            {labelAction && p.barcode && <button className="secondary small"
+              onClick={() => labelAction(p)}>Etiquetas</button>}
             {stockAction && p.tracksInventory && p.active && (
               <button className="secondary small" onClick={() => stockAction(p)}>
                 <ArrowDownToLine size={14} />

@@ -44,6 +44,9 @@
       "apps/web/dist/**/*",
       "package.json"
     ],
+    "extraResources": [
+      { "from": "node_modules/bwip-js/dist/bwip-js-node.js", "to": "bwip-js-node.cjs" }
+    ],
     "win": {
       "target": ["nsis"],
       "artifactName": "PDV-Platform-${version}-Windows-${arch}.${ext}"

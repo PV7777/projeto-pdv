@@ -6,6 +6,7 @@ const { spawn } = require('node:child_process');
 const { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } = require('node:crypto');
 const { DatabaseSync, backup } = require('node:sqlite');
 const { createPdvDatabase } = require('./database.cjs');
+const { labelSheetHtml } = require('./product-labels.cjs');
 const { createCommercialLicenseManager, machineFingerprint } = require('./commercial-license.cjs');
 
 const APP_PROTOCOLS = new Set(['http:', 'https:']);
@@ -775,6 +776,25 @@ function registerPdvHandlers() {
     'pdv:create-product': requireLicensedPermission('PRODUCT_MANAGE', (input) =>
       pdvDatabase.createProduct(input, currentUser),
     ),
+    'pdv:export-product-labels': requirePermission('PRODUCT_MANAGE', async (input) => {
+      const product = pdvDatabase.getSnapshot().products.find((item) => item.id === input?.productId);
+      if (!product) throw new Error('Produto não encontrado.');
+      const quantity = Number(input?.quantity);
+      const html = labelSheetHtml(product, quantity);
+      const result = await dialog.showSaveDialog({
+        title: 'Salvar etiquetas em PDF',
+        defaultPath: `etiquetas-${product.sku}.pdf`,
+        filters: [{ name: 'PDF', extensions: ['pdf'] }],
+      });
+      if (result.canceled || !result.filePath) return { canceled: true };
+      const pdfWindow = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
+      try {
+        await pdfWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+        fs.writeFileSync(result.filePath,
+          await pdfWindow.webContents.printToPDF({ printBackground: true, pageSize: 'A4' }));
+      } finally { pdfWindow.destroy(); }
+      return { canceled: false, path: result.filePath };
+    }),
     'pdv:update-product': requireLicensedPermission('PRODUCT_MANAGE', (input) =>
       pdvDatabase.updateProduct(input, currentUser),
     ),

@@ -19,6 +19,7 @@ contextBridge.exposeInMainWorld(
     openCash: (input) => ipcRenderer.invoke('pdv:open-cash', input),
     closeCash: (input) => ipcRenderer.invoke('pdv:close-cash', input),
     createProduct: (input) => ipcRenderer.invoke('pdv:create-product', input),
+    exportProductLabels: (input) => ipcRenderer.invoke('pdv:export-product-labels', input),
     updateProduct: (input) => ipcRenderer.invoke('pdv:update-product', input),
     setProductActive: (input) => ipcRenderer.invoke('pdv:set-product-active', input),
     adjustStock: (input) => ipcRenderer.invoke('pdv:adjust-stock', input),

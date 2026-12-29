@@ -14,6 +14,10 @@ recusar propostas e carregar um orçamento pendente para venda. O valor é confe
 finalização; mudanças de preço ou promoção exigem criar um novo orçamento. Orçamentos não
 reservam estoque.
 
+No cadastro de produtos, a ação **Etiquetas** gera um PDF A4 com até 96 etiquetas por produto,
+incluindo nome, preço, SKU e código de barras Code 128. Confira alinhamento e leitura com a
+impressora e o leitor usados na loja antes de imprimir em lote.
+
 O módulo fiscal local também calcula ICMS-ST, FCP, DIFAL, redução de base e campos configuráveis de
 IBS/CBS/Imposto Seletivo, seleciona CFOP interno ou interestadual pela UF do cliente e cria uma fila
 de rascunhos XML. Esses rascunhos não são documentos autorizados. O roteiro de integração está em
