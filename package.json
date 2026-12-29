@@ -1,6 +1,6 @@
 {
   "name": "pdv-platform",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "Plataforma modular de frente de caixa e emissao fiscal brasileira.",
   "main": "apps/desktop/main.cjs",

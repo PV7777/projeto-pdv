@@ -2826,7 +2826,7 @@ export function App() {
                   {snapshot.customers.map((customer) => (
                     <option key={customer.id} value={customer.id}>
                       {customer.name}
-                      {customer.document ? ` · ${customer.document}` : ''}
+                      {customer.document ? ` · ${formatBrazilianDocument(customer.document)}` : ''}
                     </option>
                   ))}
                 </select>
@@ -2988,7 +2988,7 @@ export function App() {
                 {snapshot.customers.map((customer) => (
                   <div className="data-row customer-row" key={customer.id}>
                     <strong>{customer.name}</strong>
-                    <span>{customer.document || 'Sem CPF/CNPJ'}</span>
+                    <span>{customer.document ? formatBrazilianDocument(customer.document) : 'Sem CPF/CNPJ'}</span>
                     <span>{customer.phone}</span>
                     <span>{customer.email}</span>
                     <div className="customer-actions">
@@ -5023,7 +5023,7 @@ export function App() {
           {dialog === 'customer' && (
             <Form onSubmit={submitCustomer} submit="Cadastrar cliente">
               <Field name="name" label="Nome ou razão social" autoFocus />
-              <Field name="document" label="CPF ou CNPJ (opcional)" required={false} />
+              <DocumentField />
               <Field name="phone" label="Telefone (opcional)" required={false} />
               <details className="optional-fields"><summary>Dados adicionais e tributação</summary>
               <Field name="email" label="E-mail" type="email" required={false} />
@@ -7050,6 +7050,34 @@ function PercentField({
         />
         <span aria-hidden="true">%</span>
       </span>
+    </label>
+  );
+}
+
+function formatBrazilianDocument(value: string) {
+  const digits = value.replace(/\D/g, '').slice(0, 14);
+  if (digits.length > 11) {
+    return digits.replace(/^(\d{0,2})(\d{0,3})(\d{0,3})(\d{0,4})(\d{0,2}).*$/, (_match, a, b, c, d, e) =>
+      [a, b && `.${b}`, c && `.${c}`, d && `/${d}`, e && `-${e}`].join(''));
+  }
+  return digits.replace(/^(\d{0,3})(\d{0,3})(\d{0,3})(\d{0,2}).*$/, (_match, a, b, c, d) =>
+    [a, b && `.${b}`, c && `.${c}`, d && `-${d}`].join(''));
+}
+
+function DocumentField() {
+  const [value, setValue] = useState('');
+  return (
+    <label>
+      CPF ou CNPJ (opcional)
+      <input
+        name="document"
+        value={value}
+        inputMode="numeric"
+        autoComplete="off"
+        maxLength={18}
+        placeholder="000.000.000-00"
+        onChange={(event) => setValue(formatBrazilianDocument(event.target.value))}
+      />
     </label>
   );
 }
