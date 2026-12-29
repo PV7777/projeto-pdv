@@ -727,6 +727,10 @@ function createPdvDatabase(filename, options = {}) {
     UNIQUE(organization_id, operation_id, event_type)
   );
   CREATE INDEX IF NOT EXISTS sync_outbox_pending_idx ON sync_outbox(acknowledged_at, created_at);`);
+  ensureColumn('sync_outbox', 'attempt_count', 'INTEGER NOT NULL DEFAULT 0');
+  ensureColumn('sync_outbox', 'last_attempt_at', 'TEXT');
+  ensureColumn('sync_outbox', 'next_attempt_at', 'TEXT');
+  ensureColumn('sync_outbox', 'last_error', 'TEXT');
   for (const [column, definition] of [
     ['ncm', 'TEXT'],
     ['cest', 'TEXT'],
@@ -4880,14 +4884,51 @@ function createPdvDatabase(filename, options = {}) {
   function listPendingSyncEvents(limit = 100) {
     const count = Math.min(500, Math.max(1, Number(limit) || 100));
     return database.prepare(`SELECT id, operation_id AS operationId, event_type AS eventType,
-      payload_json AS payloadJson, created_at AS createdAt
-      FROM sync_outbox WHERE organization_id = ? AND acknowledged_at IS NULL
-      ORDER BY created_at, id LIMIT ?`).all(activeOrganizationId, count);
+      payload_json AS payloadJson, created_at AS createdAt,
+      attempt_count AS attemptCount
+      FROM sync_outbox AS event WHERE organization_id = ? AND acknowledged_at IS NULL
+      AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+      AND NOT EXISTS (SELECT 1 FROM sync_outbox AS earlier
+        WHERE earlier.organization_id = event.organization_id
+          AND earlier.acknowledged_at IS NULL
+          AND (earlier.created_at < event.created_at OR
+            (earlier.created_at = event.created_at AND earlier.id < event.id))
+          AND earlier.next_attempt_at > ?)
+      ORDER BY created_at, id LIMIT ?`).all(activeOrganizationId, nowIso(), nowIso(), count);
+  }
+
+  function getSyncStatus() {
+    return database.prepare(`SELECT COUNT(*) AS pendingCount,
+      MIN(created_at) AS oldestPendingAt,
+      SUM(CASE WHEN next_attempt_at > ? THEN 1 ELSE 0 END) AS deferredCount,
+      MAX(last_attempt_at) AS lastAttemptAt
+      FROM sync_outbox WHERE organization_id = ? AND acknowledged_at IS NULL`)
+      .get(nowIso(), activeOrganizationId);
+  }
+
+  function recordSyncFailure(id, errorMessage) {
+    const message = String(errorMessage ?? '').trim().slice(0, 500);
+    if (!message) throw new Error('Motivo da falha de sincronização inválido.');
+    return withTransaction(database, () => {
+      const event = database.prepare(`SELECT attempt_count AS attemptCount FROM sync_outbox
+        WHERE id = ? AND organization_id = ? AND acknowledged_at IS NULL`)
+        .get(id, activeOrganizationId);
+      if (!event) return false;
+      const attempts = event.attemptCount + 1;
+      const delayMs = Math.min(60 * 60 * 1000, 5000 * 2 ** Math.min(attempts - 1, 10));
+      const attemptedAt = nowIso();
+      database.prepare(`UPDATE sync_outbox SET attempt_count = ?, last_attempt_at = ?,
+        next_attempt_at = ?, last_error = ? WHERE id = ? AND organization_id = ?`)
+        .run(attempts, attemptedAt, new Date(Date.parse(attemptedAt) + delayMs).toISOString(),
+          message, id, activeOrganizationId);
+      return true;
+    });
   }
 
   function acknowledgeSyncEvent(id, remoteReceipt) {
     if (!String(remoteReceipt ?? '').trim()) throw new Error('Confirmação remota inválida.');
-    return database.prepare(`UPDATE sync_outbox SET acknowledged_at = ?, remote_receipt = ?
+    return database.prepare(`UPDATE sync_outbox SET acknowledged_at = ?, remote_receipt = ?,
+      last_error = NULL, next_attempt_at = NULL
       WHERE id = ? AND organization_id = ? AND acknowledged_at IS NULL`)
       .run(nowIso(), String(remoteReceipt), id, activeOrganizationId).changes === 1;
   }
@@ -4949,6 +4990,8 @@ function createPdvDatabase(filename, options = {}) {
     cancelSale,
     finalizeSale,
     listPendingSyncEvents,
+    getSyncStatus,
+    recordSyncFailure,
     acknowledgeSyncEvent,
     close: () => database.close(),
   };

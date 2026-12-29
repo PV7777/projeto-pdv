@@ -57,7 +57,19 @@ test('reenvio da mesma venda não duplica estoque, pagamento nem numeração', (
     assert.equal(pending.length, 1);
     assert.equal(pending[0].operationId, request.operationId);
     assert.equal(JSON.parse(pending[0].payloadJson).saleNumber, first.receipt.number);
+    assert.equal(database.getSyncStatus().pendingCount, 1);
+    assert.equal(database.recordSyncFailure(pending[0].id, 'timeout após envio'), true);
+    assert.equal(database.listPendingSyncEvents().length, 0);
+    assert.equal(database.getSyncStatus().deferredCount, 1);
+    const sql = new DatabaseSync(path.join(directory, 'pdv.sqlite'));
+    try {
+      const attempt = sql.prepare('SELECT attempt_count, last_error FROM sync_outbox WHERE id = ?')
+        .get(pending[0].id);
+      assert.equal(attempt.attempt_count, 1);
+      assert.equal(attempt.last_error, 'timeout após envio');
+    } finally { sql.close(); }
     assert.equal(database.acknowledgeSyncEvent(pending[0].id, 'server-receipt-1'), true);
+    assert.equal(database.getSyncStatus().pendingCount, 0);
     assert.equal(database.listPendingSyncEvents().length, 0);
     assert.throws(() => database.finalizeSale({ ...request, saleDiscount: '1' }), /dados diferentes/);
   } finally {

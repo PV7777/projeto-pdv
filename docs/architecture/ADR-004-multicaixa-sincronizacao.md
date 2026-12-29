@@ -34,6 +34,12 @@ central que o receba. Antes de ativá-lo, versionar o esquema do evento, incluir
 loja/terminal e criar a projeção central de estoque com política explícita para venda simultânea
 ou venda offline acima do saldo. O banco PostgreSQL central deve ser a fonte da visão consolidada.
 
+A outbox local agora registra quantidade e horário das tentativas, próxima tentativa e último erro.
+Falhas aplicam espera exponencial limitada a uma hora; eventos posteriores não ultrapassam um
+evento adiado. O recibo remoto só deve ser gravado após confirmação durável do servidor. O status
+local informa total pendente, fila adiada e evento mais antigo. Ainda falta o transporte HTTPS e
+uma tela de acompanhamento para o operador.
+
 ## Instalação
 
 Distribuir um instalador NSIS por usuário, com atalhos e atualização controlada. Primeiro acesso:
