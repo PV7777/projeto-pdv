@@ -125,6 +125,8 @@ type DeploymentStatus = {
     thumbprint: string;
   };
   tef: { ready: boolean; provider: string; message: string };
+  sync: { pendingCount: number; deferredCount: number; oldestPendingAt: string | null;
+    lastAttemptAt: string | null };
 };
 type ItemType = 'RESALE' | 'RAW_MATERIAL' | 'FINISHED_GOOD' | 'CONSUMABLE' | 'SERVICE';
 type FiscalProfile = {
@@ -4593,6 +4595,30 @@ export function App() {
                   <small>Credenciais locais prontas para conectores</small>
                 </span>
               </div>
+            </section>
+
+            <section className="deployment-section">
+              <div className="section-title">
+                <span>SINCRONIZAÇÃO</span>
+                <h3>Fila local de operações</h3>
+                <p>As vendas continuam salvas neste caixa enquanto o serviço central não está conectado.</p>
+              </div>
+              <div className="deployment-grid four">
+                <article><strong>{deploymentStatus?.sync.pendingCount ?? 0} pendente(s)</strong>
+                  <small>Operações aguardando confirmação central</small></article>
+                <article><strong>{deploymentStatus?.sync.deferredCount ?? 0} adiada(s)</strong>
+                  <small>Nova tentativa após uma falha</small></article>
+                <article><strong>Mais antiga</strong>
+                  <small>{deploymentStatus?.sync.oldestPendingAt
+                    ? dateTime(deploymentStatus.sync.oldestPendingAt) : 'Fila vazia'}</small></article>
+                <article><strong>Última tentativa</strong>
+                  <small>{deploymentStatus?.sync.lastAttemptAt
+                    ? dateTime(deploymentStatus.sync.lastAttemptAt) : 'Nenhuma'}</small></article>
+              </div>
+              <button className="secondary small" onClick={() =>
+                void window.pdvDesktop!.getDeploymentStatus().then(setDeploymentStatus).catch(showError)}>
+                Atualizar estado
+              </button>
             </section>
 
             <section className="deployment-section">

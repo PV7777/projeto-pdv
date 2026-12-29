@@ -1125,6 +1125,7 @@ function registerPdvHandlers() {
         appVersion: app.getVersion(),
         osProtection: safeStorage.isEncryptionAvailable(),
         tef: pdvDatabase.getTefStatus(),
+        sync: pdvDatabase.getSyncStatus(),
       };
     }),
     'pdv:select-external-backup-directory': requirePermission('BACKUP_MANAGE', async () => {
@@ -1328,11 +1329,11 @@ app.whenReady().then(() => {
   const deployment = readDeploymentSettings();
   if (deployment.automaticUpdateCheck && deployment.updateManifestUrl)
     void checkConfiguredUpdate().catch((error) => writeDiagnostic('UPDATE_CHECK', error));
-  void createAutomaticBackup().catch((error) => console.error('Automatic backup failed', error));
+  void createAutomaticBackup().catch((error) => writeDiagnostic('AUTOMATIC_BACKUP', error));
   backupTimer = setInterval(
     () =>
       void createAutomaticBackup().catch((error) =>
-        console.error('Automatic backup failed', error),
+        writeDiagnostic('AUTOMATIC_BACKUP', error),
       ),
     12 * 60 * 60 * 1000,
   );

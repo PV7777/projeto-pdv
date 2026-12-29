@@ -4900,7 +4900,7 @@ function createPdvDatabase(filename, options = {}) {
   function getSyncStatus() {
     return database.prepare(`SELECT COUNT(*) AS pendingCount,
       MIN(created_at) AS oldestPendingAt,
-      SUM(CASE WHEN next_attempt_at > ? THEN 1 ELSE 0 END) AS deferredCount,
+      COALESCE(SUM(CASE WHEN next_attempt_at > ? THEN 1 ELSE 0 END), 0) AS deferredCount,
       MAX(last_attempt_at) AS lastAttemptAt
       FROM sync_outbox WHERE organization_id = ? AND acknowledged_at IS NULL`)
       .get(nowIso(), activeOrganizationId);

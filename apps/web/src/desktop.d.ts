@@ -818,6 +818,8 @@ declare global {
           thumbprint: string;
         };
         tef: { ready: boolean; provider: string; message: string };
+  sync: { pendingCount: number; deferredCount: number; oldestPendingAt: string | null;
+    lastAttemptAt: string | null };
       }>;
       selectExternalBackupDirectory(): Promise<{ canceled: boolean; directory?: string }>;
       syncExternalBackup(): Promise<{ path: string; createdAt: string }>;

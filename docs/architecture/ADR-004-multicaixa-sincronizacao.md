@@ -37,8 +37,12 @@ ou venda offline acima do saldo. O banco PostgreSQL central deve ser a fonte da 
 A outbox local agora registra quantidade e horário das tentativas, próxima tentativa e último erro.
 Falhas aplicam espera exponencial limitada a uma hora; eventos posteriores não ultrapassam um
 evento adiado. O recibo remoto só deve ser gravado após confirmação durável do servidor. O status
-local informa total pendente, fila adiada e evento mais antigo. Ainda falta o transporte HTTPS e
-uma tela de acompanhamento para o operador.
+local informa total pendente, fila adiada e evento mais antigo.
+
+O cliente de transporte já aceita um endpoint HTTPS, envia um evento por vez com chave de
+idempotência e hash do corpo, e exige recibo com o mesmo `operationId`. O estado da fila aparece
+no centro de implantação. O transporte permanece desligado até existir o serviço central e uma
+credencial própria por instalação; ligar um destino arbitrário poderia expor dados de vendas.
 
 ## Instalação
 
