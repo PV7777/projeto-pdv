@@ -543,6 +543,7 @@ type Dialog =
   | 'quick-product'
   | 'edit-product'
   | 'stock'
+  | 'product-labels'
   | 'payment'
   | 'customer'
   | 'supplier'
@@ -1557,17 +1558,22 @@ export function App() {
       showError(error);
     }
   }
-  async function exportProductLabels(product: Product) {
-    const answer = prompt(`Quantas etiquetas para ${product.name}? (1 a 96)`, '24');
-    if (answer === null) return;
-    const quantity = Number(answer);
+  async function exportProductLabels(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selectedProduct) return;
+    const quantity = Number(new FormData(event.currentTarget).get('quantity'));
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > 96) {
       setNotice({ kind: 'error', text: 'Informe de 1 a 96 etiquetas.' });
       return;
     }
     try {
-      const result = await window.pdvDesktop!.exportProductLabels({ productId: product.id, quantity });
-      if (!result.canceled) setNotice({ kind: 'ok', text: `Etiquetas salvas em ${result.path}.` });
+      const result = await window.pdvDesktop!.exportProductLabels({ productId: selectedProduct.id, quantity });
+      if (!result.canceled) {
+        setDialog(null);
+        setNotice({ kind: 'ok', text: result.openError
+          ? `Etiquetas salvas em ${result.path}. Abra o PDF para visualizar.`
+          : `Etiquetas abertas e salvas em ${result.path}.` });
+      }
     } catch (error) { showError(error); }
   }
   async function submitStock(event: FormEvent<HTMLFormElement>) {
@@ -2972,7 +2978,7 @@ export function App() {
                 setDialog('edit-product');
               }}
               activeAction={(product) => void toggleProductActive(product)}
-              labelAction={(product) => void exportProductLabels(product)}
+              labelAction={(product) => { setSelectedProduct(product); setDialog('product-labels'); }}
             />
           </Page>
         )}
@@ -5010,6 +5016,14 @@ export function App() {
               <Field name="reason" label="Motivo do ajuste" />
             </Form>
           )}
+          {dialog === 'product-labels' && (
+            <Form onSubmit={exportProductLabels} submit="Gerar e abrir PDF">
+              <p className="selected"><strong>{selectedProduct?.name}</strong></p>
+              <Field name="quantity" label="Quantidade de etiquetas" type="number"
+                min={1} max={96} step={1} defaultValue={24} autoFocus />
+              <p className="hint">As etiquetas serão salvas em PDF e abertas para visualização.</p>
+            </Form>
+          )}
           {dialog === 'payment' && (
             <PaymentForm
               total={total}
@@ -5597,6 +5611,7 @@ function dialogTitle(dialog: Exclude<Dialog, null>) {
     'quick-product': 'Cadastrar código não encontrado',
     'edit-product': 'Editar produto',
     stock: 'Movimentar estoque',
+    'product-labels': 'Etiquetas do produto',
     payment: 'Receber pagamento',
     customer: 'Novo cliente',
     supplier: 'Novo fornecedor',

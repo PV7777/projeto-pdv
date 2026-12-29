@@ -820,7 +820,8 @@ function registerPdvHandlers() {
         fs.writeFileSync(result.filePath,
           await pdfWindow.webContents.printToPDF({ printBackground: true, pageSize: 'A4' }));
       } finally { pdfWindow.destroy(); }
-      return { canceled: false, path: result.filePath };
+      const openError = await shell.openPath(result.filePath);
+      return { canceled: false, path: result.filePath, openError };
     }),
     'pdv:update-product': requireLicensedPermission('PRODUCT_MANAGE', (input) =>
       pdvDatabase.updateProduct(input, currentUser),

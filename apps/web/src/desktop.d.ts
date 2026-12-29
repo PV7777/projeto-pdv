@@ -473,7 +473,7 @@ declare global {
         id: string; number: number; total: string }>;
       declineQuotation(input: { id: string }): Promise<unknown>;
       exportProductLabels(input: { productId: string; quantity: number }): Promise<
-        { canceled: true } | { canceled: false; path: string }>;
+        { canceled: true } | { canceled: false; path: string; openError: string }>;
       openCash(input: { operatorName: string; openingAmount: string }): Promise<Snapshot>;
       closeCash(input: { countedAmount: string }): Promise<{
         snapshot: Snapshot;
