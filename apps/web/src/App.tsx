@@ -4302,6 +4302,9 @@ export function App() {
                       ? `Validade ${dateTime(String(snapshot.company.licenseExpiresAt))}`
                       : 'Licença vinculada à instalação'}
                   </span>
+                  {snapshot.company.licenseReason && (
+                    <span>{String(snapshot.company.licenseReason)}</span>
+                  )}
                 </div>
                 <div>
                   <small>INSTALAÇÃO</small>
@@ -4316,8 +4319,7 @@ export function App() {
                   <span>Tributos congelados no momento da venda</span>
                 </div>
               </div>
-              {String(snapshot.company.licenseStatus) !== 'ACTIVE' && (
-                <form className="license-form" onSubmit={submitLicense}>
+              <form className="license-form" onSubmit={submitLicense}>
                   <label>
                     Chave de licença
                     <input
@@ -4328,10 +4330,9 @@ export function App() {
                     />
                   </label>
                   <button className="primary compact" type="submit">
-                    Ativar instalação
+                    Ativar ou renovar
                   </button>
-                </form>
-              )}
+              </form>
             </section>
             <CompanyForm company={snapshot.company} onSubmit={submitCompany} />
           </Page>

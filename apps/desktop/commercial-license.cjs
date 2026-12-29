@@ -54,7 +54,13 @@ function createCommercialLicenseManager({ userDataPath, safeStorage, serverUrl, 
     const stored = safeStorage.isEncryptionAvailable()
       ? safeStorage.encryptString(json)
       : Buffer.from(Buffer.from(json).toString('base64'));
-    fs.writeFileSync(filename, stored, { mode: 0o600 });
+    const temporary = `${filename}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temporary, stored, { mode: 0o600 });
+      fs.renameSync(temporary, filename);
+    } finally {
+      if (fs.existsSync(temporary)) fs.rmSync(temporary);
+    }
   }
 
   function evaluate(container, identity) {
@@ -127,12 +133,14 @@ function createCommercialLicenseManager({ userDataPath, safeStorage, serverUrl, 
     if (!container?.token || !['ACTIVE', 'GRACE'].includes(state.status)) return state;
     try {
       await request('/licenses/validate', { token: container.token });
+      if (readContainer()?.token !== container.token) return load(identity);
       container.lastOnlineAt = new Date().toISOString();
       writeContainer(container);
       state = evaluate(container, identity);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       if (/revogada|vencida|inexistente/i.test(reason)) {
+        if (readContainer()?.token !== container.token) return load(identity);
         container.invalidReason = reason;
         writeContainer(container);
         state = evaluate(container, identity);

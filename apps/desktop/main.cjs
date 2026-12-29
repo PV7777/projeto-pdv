@@ -684,6 +684,21 @@ function registerPdvHandlers() {
     if (!snapshot) return snapshot;
     const allowed = (permission) =>
       currentUser?.role === 'ADMIN' || currentUser?.permissions?.includes(permission);
+    const identity = pdvDatabase.getLicenseIdentity(currentUser);
+    const licenseState = licenseManager.load(identity);
+    const trialActive =
+      identity.databaseStatus === 'TRIAL' && Date.parse(identity.trialExpiresAt) > Date.now();
+    const licensedCompany = {
+      ...snapshot.company,
+      licenseStatus: ['ACTIVE', 'GRACE'].includes(licenseState.status)
+        ? licenseState.status
+        : trialActive
+          ? 'TRIAL'
+          : licenseState.status,
+      licenseExpiresAt: licenseState.entitlement?.expiresAt ??
+        (trialActive ? identity.trialExpiresAt : ''),
+      licenseReason: licenseState.reason,
+    };
     return {
       ...snapshot,
       cashSummary: allowed('SALES_OVERRIDE') ? snapshot.cashSummary : snapshot.cashSummary && {
@@ -703,10 +718,13 @@ function registerPdvHandlers() {
       purchaseInvoices: allowed('PURCHASE_MANAGE') ? snapshot.purchaseInvoices : [],
       fiscalProfiles: allowed('FISCAL_MANAGE') ? snapshot.fiscalProfiles : [],
       company: allowed('COMPANY_MANAGE')
-        ? snapshot.company
+        ? licensedCompany
         : {
             legalName: snapshot.company?.legalName ?? '',
             tradeName: snapshot.company?.tradeName ?? '',
+            licenseStatus: licensedCompany.licenseStatus,
+            licenseExpiresAt: licensedCompany.licenseExpiresAt,
+            licenseReason: licensedCompany.licenseReason,
           },
     };
   };
@@ -747,7 +765,7 @@ function registerPdvHandlers() {
     if (identity.databaseStatus === 'TRIAL' && Date.parse(identity.trialExpiresAt) > Date.now())
       return;
     throw new Error(
-      'Licença vencida ou inválida. Consultas e backups continuam disponíveis; regularize a ativação para registrar novas operações.',
+      `${state.reason} Consultas e backups continuam disponíveis; ative ou renove a licença para registrar novas operações.`,
     );
   };
   const requireLicensedUser = (handler) =>
