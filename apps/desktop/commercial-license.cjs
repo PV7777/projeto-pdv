@@ -34,9 +34,9 @@ function verifyToken(token, publicKeyPem) {
   return payload;
 }
 
-function createCommercialLicenseManager({ userDataPath, safeStorage, serverUrl }) {
+function createCommercialLicenseManager({ userDataPath, safeStorage, serverUrl, publicKeyPem }) {
   const filename = path.join(userDataPath, 'commercial-license.dat');
-  const publicKey = fs.readFileSync(path.join(__dirname, 'license-public.pem'), 'utf8');
+  const publicKey = publicKeyPem ?? fs.readFileSync(path.join(__dirname, 'license-public.pem'), 'utf8');
   const fingerprint = machineFingerprint();
   let state = { status: 'UNLICENSED', reason: 'Licença comercial ainda não ativada.' };
 
@@ -58,6 +58,8 @@ function createCommercialLicenseManager({ userDataPath, safeStorage, serverUrl }
   }
 
   function evaluate(container, identity) {
+    if (container?.invalidReason)
+      return { status: 'INVALID', reason: container.invalidReason };
     if (!container?.token)
       return { status: 'UNLICENSED', reason: 'Licença comercial ainda não ativada.' };
     const entitlement = verifyToken(container.token, publicKey);
@@ -129,6 +131,13 @@ function createCommercialLicenseManager({ userDataPath, safeStorage, serverUrl }
       writeContainer(container);
       state = evaluate(container, identity);
     } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      if (/revogada|vencida|inexistente/i.test(reason)) {
+        container.invalidReason = reason;
+        writeContainer(container);
+        state = evaluate(container, identity);
+        return state;
+      }
       state = { ...state, reason: `${state.reason} Validação online pendente.` };
     }
     return state;

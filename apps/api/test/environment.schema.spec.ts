@@ -24,4 +24,8 @@ describe('validateEnvironment', () => {
       'Configuracao de ambiente invalida',
     );
   });
+
+  it('exige token administrativo próprio em produção', () => {
+    expect(() => validateEnvironment({ NODE_ENV: 'production' })).toThrow('LICENSE_ADMIN_TOKEN');
+  });
 });

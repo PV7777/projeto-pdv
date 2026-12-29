@@ -21,6 +21,22 @@ Nunca envie a chave privada ao cliente nem a inclua no executável.
 
 ## Emissão
 
+Antes da primeira instalação, cadastre o nome da empresa em **Convidar cliente** no painel.
+O painel gera um convite de uso único com validade de até 30 dias e reserva o código da empresa.
+O cliente digita esse convite no primeiro acesso e cria o administrador. O nome e o código da
+empresa vêm do servidor, sem cadastro livre no aplicativo. O primeiro acesso exige conexão;
+depois disso, o caixa local pode operar sem conexão dentro das regras da licença.
+
+O convite não é uma licença comercial: ele autoriza o cadastro inicial. Emita a chave de
+ativação para o código da empresa reservado e entregue-a separadamente ao administrador.
+Convites usados ou vencidos aparecem no painel sem revelar novamente o código secreto.
+
+Para uso administrativo em desenvolvimento, abra `/api/v1/licenses/admin/panel` na API e
+informe o `LICENSE_ADMIN_TOKEN`. O painel gera licenças de 30 dias por padrão, lista estados
+e permite revogação. A tolerância offline padrão do painel é zero: após o vencimento, novas
+operações comerciais ficam bloqueadas. Login, consultas, relatórios e backups permanecem
+disponíveis.
+
 Requisição administrativa para `POST /api/v1/licenses/admin/issue`, com o cabeçalho
 `Authorization: Bearer <LICENSE_ADMIN_TOKEN>`:
 
@@ -30,7 +46,7 @@ Requisição administrativa para `POST /api/v1/licenses/admin/issue`, com o cabe
   "plan": "PROFESSIONAL",
   "expiresAt": "2027-10-16T23:59:59.000Z",
   "maxActivations": 2,
-  "offlineGraceDays": 7,
+  "offlineGraceDays": 0,
   "features": ["POS", "INVENTORY", "FISCAL", "REPORTS"]
 }
 ```

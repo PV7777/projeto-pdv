@@ -45,7 +45,7 @@ export class LicensingService {
       throw new Error('Quantidade de ativações inválida.');
     if (
       !Number.isInteger(input.offlineGraceDays) ||
-      input.offlineGraceDays < 1 ||
+      input.offlineGraceDays < 0 ||
       input.offlineGraceDays > 30
     )
       throw new Error('Tolerância offline inválida.');
@@ -105,6 +105,28 @@ export class LicensingService {
     record.revokedAt = new Date().toISOString();
     this.repository.save(record);
     return { licenseId: id, revokedAt: record.revokedAt };
+  }
+
+  list() {
+    return this.repository.list().map(({ activationCodeHash: _hash, ...record }) => record);
+  }
+
+  issueInvite(companyName: string, days: number) {
+    const name = companyName.trim();
+    if (name.length < 2 || name.length > 120) throw new Error('Nome da empresa inválido.');
+    if (!Number.isInteger(days) || days < 1 || days > 30) throw new Error('Validade do convite inválida.');
+    return this.repository.issueInvite(name, new Date(Date.now() + days * 86_400_000).toISOString());
+  }
+
+  claimInvite(input: { code: string; installationId: string; deviceFingerprint: string }) {
+    if (!/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(input.installationId) ||
+        !/^[A-F0-9]{64}$/i.test(input.deviceFingerprint))
+      throw new Error('Identidade da instalação inválida.');
+    return this.repository.claimInvite(input.code, input.installationId, input.deviceFingerprint);
+  }
+
+  listInvites() {
+    return this.repository.listInvites();
   }
 
   private entitlement(

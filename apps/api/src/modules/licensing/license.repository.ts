@@ -18,14 +18,26 @@ export type LicenseRecord = {
   createdAt: string;
 };
 
-type Store = { licenses: LicenseRecord[] };
+export type EnrollmentInvite = {
+  codeHash: string;
+  organizationCode: string;
+  companyName: string;
+  expiresAt: string;
+  createdAt: string;
+  claimedInstallationId: string | null;
+  claimedFingerprint: string | null;
+  claimedAt: string | null;
+};
+
+type Store = { licenses: LicenseRecord[]; invites: EnrollmentInvite[] };
 
 export class LicenseRepository {
   constructor(private readonly filename: string) {}
 
   private read(): Store {
-    if (!existsSync(this.filename)) return { licenses: [] };
-    return JSON.parse(readFileSync(this.filename, 'utf8')) as Store;
+    if (!existsSync(this.filename)) return { licenses: [], invites: [] };
+    const store = JSON.parse(readFileSync(this.filename, 'utf8')) as Store;
+    return { licenses: store.licenses ?? [], invites: store.invites ?? [] };
   }
 
   private write(store: Store): void {
@@ -75,11 +87,52 @@ export class LicenseRepository {
     return this.read().licenses.find((item) => item.id === id);
   }
 
+  list(): LicenseRecord[] {
+    return this.read().licenses;
+  }
+
   save(record: LicenseRecord): void {
     const store = this.read();
     const index = store.licenses.findIndex((item) => item.id === record.id);
     if (index < 0) throw new Error('Licença não encontrada.');
     store.licenses[index] = record;
     this.write(store);
+  }
+
+  issueInvite(companyName: string, expiresAt: string) {
+    const code = randomBytes(20).toString('hex').toUpperCase().match(/.{1,5}/g)?.join('-') ?? '';
+    const store = this.read();
+    let organizationCode: string;
+    do {
+      organizationCode = `EMP-${randomBytes(4).toString('hex').toUpperCase()}`;
+    } while (store.invites.some((invite) => invite.organizationCode === organizationCode));
+    const invite: EnrollmentInvite = {
+      codeHash: LicenseRepository.hashActivationCode(code), organizationCode, companyName,
+      expiresAt, createdAt: new Date().toISOString(), claimedInstallationId: null,
+      claimedFingerprint: null, claimedAt: null,
+    };
+    store.invites.push(invite);
+    this.write(store);
+    return { code, organizationCode, companyName, expiresAt };
+  }
+
+  claimInvite(code: string, installationId: string, deviceFingerprint: string) {
+    const store = this.read();
+    const invite = store.invites.find((item) => item.codeHash === LicenseRepository.hashActivationCode(code));
+    if (!invite || Date.parse(invite.expiresAt) <= Date.now()) throw new Error('Convite inválido ou vencido.');
+    if (invite.claimedInstallationId &&
+        (invite.claimedInstallationId !== installationId || invite.claimedFingerprint !== deviceFingerprint))
+      throw new Error('Este convite já foi utilizado em outra instalação.');
+    if (!invite.claimedInstallationId) {
+      invite.claimedInstallationId = installationId;
+      invite.claimedFingerprint = deviceFingerprint;
+      invite.claimedAt = new Date().toISOString();
+      this.write(store);
+    }
+    return { organizationCode: invite.organizationCode, companyName: invite.companyName };
+  }
+
+  listInvites() {
+    return this.read().invites.map(({ codeHash: _hash, ...invite }) => invite);
   }
 }

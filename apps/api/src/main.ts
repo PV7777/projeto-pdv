@@ -15,7 +15,10 @@ async function bootstrap(): Promise<void> {
   app.enableShutdownHooks();
   app.setGlobalPrefix('api/v1');
 
-  await app.listen(config.get('PORT', { infer: true }), '0.0.0.0');
+  await app.listen(
+    config.get('PORT', { infer: true }),
+    config.get('NODE_ENV', { infer: true }) === 'production' ? '0.0.0.0' : '127.0.0.1',
+  );
 }
 
 void bootstrap();

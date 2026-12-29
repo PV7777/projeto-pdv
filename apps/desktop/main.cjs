@@ -3,10 +3,10 @@ const path = require('node:path');
 const fs = require('node:fs');
 const https = require('node:https');
 const { spawn } = require('node:child_process');
-const { createCipheriv, createDecipheriv, createHash, randomBytes } = require('node:crypto');
+const { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } = require('node:crypto');
 const { DatabaseSync, backup } = require('node:sqlite');
 const { createPdvDatabase } = require('./database.cjs');
-const { createCommercialLicenseManager } = require('./commercial-license.cjs');
+const { createCommercialLicenseManager, machineFingerprint } = require('./commercial-license.cjs');
 
 const APP_PROTOCOLS = new Set(['http:', 'https:']);
 
@@ -45,7 +45,7 @@ function createMainWindow() {
     }
   });
 
-  const rendererPath = path.join(app.getAppPath(), 'apps', 'web', 'dist', 'index.html');
+  const rendererPath = path.join(__dirname, '..', 'web', 'dist', 'index.html');
   void mainWindow.loadFile(rendererPath);
 }
 
@@ -485,13 +485,6 @@ function replaceDatabaseFrom(source) {
   return safetyPath;
 }
 
-ipcMain.handle('runtime:get-status', () => ({
-  mode: 'desktop',
-  ready: true,
-  version: app.getVersion(),
-  platform: process.platform,
-}));
-
 const escapeHtml = (value) =>
   String(value ?? '').replace(
     /[&<>'"]/g,
@@ -604,18 +597,65 @@ async function printTestPage(input) {
 }
 
 function registerPdvHandlers() {
+  ipcMain.handle('runtime:get-status', () => ({
+    mode: 'desktop',
+    ready: true,
+    version: app.getVersion(),
+    platform: process.platform,
+  }));
   ipcMain.handle('auth:get-state', () => ({
     ...pdvDatabase.getAuthState(),
     user: currentUser,
     license: licenseManager?.getState() ?? null,
   }));
-  ipcMain.handle('auth:bootstrap', (_event, input) => {
-    currentUser = pdvDatabase.bootstrapAdmin(input);
+  ipcMain.handle('auth:bootstrap', async (_event, input) => {
+    if (pdvDatabase.getAuthState().initialized) throw new Error('O administrador inicial já foi criado.');
+    const inviteCode = String(input?.inviteCode ?? '').trim();
+    if (!inviteCode) throw new Error('Informe o convite enviado pelo fornecedor do PDV.');
+    if (String(input.name ?? '').trim().length < 2 ||
+        !/^[a-z0-9._-]{3,32}$/.test(String(input.username ?? '').trim().toLowerCase()) ||
+        String(input.password ?? '').length < 8)
+      throw new Error('Confira nome, empresa, usuário e senha antes de usar o convite.');
+    const requestedUrl = String(input.serverUrl ?? '').trim() || readDeploymentSettings().licenseServerUrl;
+    const parsedUrl = new URL(requestedUrl);
+    if (parsedUrl.protocol !== 'https:' &&
+        !(parsedUrl.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(parsedUrl.hostname)))
+      throw new Error('O servidor de licenças deve usar HTTPS.');
+    const serverUrl = parsedUrl.href.replace(/\/$/, '');
+    const pendingPath = path.join(app.getPath('userData'), 'pending-enrollment.json');
+    const codeHash = createHash('sha256').update(inviteCode.toUpperCase()).digest('hex');
+    let pending = null;
+    try { pending = JSON.parse(fs.readFileSync(pendingPath, 'utf8')); } catch { /* Primeira tentativa. */ }
+    const installationId = pending?.codeHash === codeHash ? pending.installationId : randomUUID();
+    if (pending?.codeHash !== codeHash)
+      fs.writeFileSync(pendingPath, JSON.stringify({ codeHash, installationId }), { mode: 0o600 });
+    const response = await fetch(`${serverUrl}/licenses/enroll`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: inviteCode, installationId, deviceFingerprint: machineFingerprint() }),
+      signal: AbortSignal.timeout(12_000),
+    });
+    const enrollment = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      if (response.status === 400) fs.rmSync(pendingPath, { force: true });
+      throw new Error(enrollment.message || 'Não foi possível validar o convite.');
+    }
+    if (!/^EMP-[A-F0-9]{8}$/.test(enrollment.organizationCode) ||
+        typeof enrollment.companyName !== 'string' || enrollment.companyName.trim().length < 2)
+      throw new Error('O servidor retornou um convite inválido.');
+    currentUser = pdvDatabase.bootstrapAdmin({ ...input, companyName: enrollment.companyName,
+      organizationCode: enrollment.organizationCode, installationId });
+    const settings = readDeploymentSettings();
+    writeDeploymentSettings({ ...settings, licenseServerUrl: serverUrl });
+    licenseManager = createCommercialLicenseManager({ userDataPath: app.getPath('userData'), safeStorage, serverUrl });
+    fs.rmSync(pendingPath, { force: true });
     sessionTouchedAt = Date.now();
     return currentUser;
   });
   ipcMain.handle('auth:login', (_event, input) => {
-    currentUser = pdvDatabase.authenticate(input);
+    const user = pdvDatabase.authenticate(input);
+    if (input.accessProfile && input.accessProfile !== user.role)
+      throw new Error('A área escolhida não corresponde ao perfil deste usuário.');
+    currentUser = user;
     sessionTouchedAt = Date.now();
     const identity = pdvDatabase.getLicenseIdentity(currentUser);
     licenseManager.load(identity);
@@ -636,6 +676,10 @@ function registerPdvHandlers() {
       currentUser?.role === 'ADMIN' || currentUser?.permissions?.includes(permission);
     return {
       ...snapshot,
+      cashSummary: allowed('SALES_OVERRIDE') ? snapshot.cashSummary : snapshot.cashSummary && {
+        ...snapshot.cashSummary,
+        expectedAmount: null,
+      },
       products: allowed('PRODUCT_MANAGE')
         ? snapshot.products
         : snapshot.products
@@ -687,10 +731,9 @@ function registerPdvHandlers() {
       return handler(input);
     });
   const assertCommercialAccess = () => {
-    const state = licenseManager.getState();
-    if (['ACTIVE', 'GRACE'].includes(state.status)) return;
     const identity = pdvDatabase.getLicenseIdentity(currentUser);
-    if (identity.databaseStatus === 'ACTIVE' && !state.entitlement) return;
+    const state = licenseManager.load(identity);
+    if (['ACTIVE', 'GRACE'].includes(state.status)) return;
     if (identity.databaseStatus === 'TRIAL' && Date.parse(identity.trialExpiresAt) > Date.now())
       return;
     throw new Error(
@@ -714,6 +757,9 @@ function registerPdvHandlers() {
     });
   const handlers = {
     'pdv:get-snapshot': requireUser(() => pdvDatabase.getSnapshot()),
+    'pdv:save-promotion': requireLicensedAdmin((input) => pdvDatabase.savePromotion(input, currentUser)),
+    'pdv:save-loyalty-settings': requireLicensedAdmin((input) => pdvDatabase.saveLoyaltySettings(input, currentUser)),
+    'pdv:quote-sale': requireLicensedPermission('POS_SALE', (input) => pdvDatabase.quoteSale(input)),
     'pdv:open-cash': requireLicensedPermission('CASH_MANAGE', (input) =>
       pdvDatabase.openCash({ ...input, operatorName: currentUser.name }),
     ),
@@ -732,6 +778,9 @@ function registerPdvHandlers() {
     'pdv:adjust-stock': requireLicensedPermission('INVENTORY_MANAGE', (input) =>
       pdvDatabase.adjustStock(input, currentUser),
     ),
+    'pdv:apply-inventory-count-batch': requireLicensedPermission('INVENTORY_MANAGE', (input) =>
+      pdvDatabase.applyInventoryCountBatch(input, currentUser),
+    ),
     'pdv:finalize-sale': requireLicensedPermission('POS_SALE', (input) =>
       pdvDatabase.finalizeSale(input),
     ),
@@ -749,6 +798,9 @@ function registerPdvHandlers() {
     ),
     'pdv:create-customer': requireLicensedPermission('CUSTOMER_MANAGE', (input) =>
       pdvDatabase.createCustomer(input),
+    ),
+    'pdv:get-customer-history': requireLicensedPermission('CUSTOMER_MANAGE', (input) =>
+      pdvDatabase.getCustomerHistory(input),
     ),
     'pdv:create-supplier': requireLicensedPermission('PURCHASE_MANAGE', (input) =>
       pdvDatabase.createSupplier(input, currentUser),
@@ -885,6 +937,39 @@ function registerPdvHandlers() {
     'pdv:test-printer': requirePermission('SETTINGS_MANAGE', (input) => printTestPage(input)),
     'pdv:print-receipt': requireUser((input) => printSaleReceipt(input)),
     'pdv:get-reports': requirePermission('REPORT_VIEW', (input) => pdvDatabase.getReports(input)),
+    'pdv:export-report': requirePermission('REPORT_VIEW', async (input) => {
+      const format = String(input?.format ?? '').toUpperCase();
+      if (!['CSV', 'PDF'].includes(format)) throw new Error('Formato de relatório inválido.');
+      const report = pdvDatabase.getReports({ from: input?.from, to: input?.to });
+      const sections = [
+        ['Resumo', [report.summary]], ['Formas de pagamento', report.payments],
+        ['Produtos vendidos', report.products], ['Vendas por dia', report.daily],
+        ['Estoque baixo', report.lowStock], ['Produtos sem venda', report.dormantProducts],
+        ['Curva ABC', report.abc],
+      ];
+      const extension = format.toLowerCase();
+      const result = await dialog.showSaveDialog({
+        title: 'Exportar relatório gerencial',
+        defaultPath: `relatorio-${report.period.from}-${report.period.to}.${extension}`,
+        filters: [{ name: format, extensions: [extension] }],
+      });
+      if (result.canceled || !result.filePath) return { canceled: true };
+      if (format === 'CSV') {
+        const rows = sections.flatMap(([section, entries]) => entries.map((entry) => ({ secao: section, ...entry })));
+        const columns = [...new Set(rows.flatMap((row) => Object.keys(row)))];
+        fs.writeFileSync(result.filePath, rowsToCsv(rows.map((row) => Object.fromEntries(columns.map((column) => [column, row[column] ?? ''])))), 'utf8');
+      } else {
+        const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
+        const html = `<!doctype html><html><head><meta charset="utf-8"><style>body{font:12px Arial;color:#222;padding:20px}h1{font-size:22px}h2{font-size:15px;margin-top:24px}table{width:100%;border-collapse:collapse}th,td{border-bottom:1px solid #ddd;padding:5px;text-align:left;overflow-wrap:anywhere}th{background:#eee}@page{size:A4;margin:15mm}</style></head><body><h1>Relatório gerencial</h1><p>Período: ${escapeHtml(report.period.from)} a ${escapeHtml(report.period.to)}</p><p>Margem bruta estimada com o custo atual dos produtos.</p>${sections.map(([title, entries]) => `<h2>${escapeHtml(title)}</h2>${entries.length ? `<table><thead><tr>${Object.keys(entries[0]).map((key) => `<th>${escapeHtml(key)}</th>`).join('')}</tr></thead><tbody>${entries.map((entry) => `<tr>${Object.values(entry).map((value) => `<td>${escapeHtml(value)}</td>`).join('')}</tr>`).join('')}</tbody></table>` : '<p>Sem registros.</p>'}`).join('')}</body></html>`;
+        const pdfWindow = new BrowserWindow({ show: false, webPreferences: { sandbox: true } });
+        try {
+          await pdfWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+          const pdf = await pdfWindow.webContents.printToPDF({ printBackground: true });
+          fs.writeFileSync(result.filePath, pdf);
+        } finally { pdfWindow.destroy(); }
+      }
+      return { canceled: false, path: result.filePath };
+    }),
     'pdv:export-csv': requirePermission('REPORT_VIEW', async (input) => {
       const kind = String(input?.kind ?? '').toUpperCase();
       const labels = {

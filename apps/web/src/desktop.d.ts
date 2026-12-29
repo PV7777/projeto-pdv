@@ -1,5 +1,8 @@
 export {};
 type Snapshot = {
+  promotions: { id: string; name: string; scope: 'PRODUCT' | 'CATEGORY'; target: string; rate: string; startsOn: string; endsOn: string; active: boolean }[];
+  loyaltyEarnRate: string;
+  pendingOperations: { suspendedSales: number; fiscalConfiguration: number; fiscalReady: number };
   cashSession: null | {
     id: string;
     operatorName: string;
@@ -188,6 +191,7 @@ type Snapshot = {
     state: string;
     taxpayerIndicator: 'TAXPAYER' | 'EXEMPT' | 'NON_TAXPAYER';
     anonymizedAt: string;
+    cashbackBalance: string;
   }[];
   cashMovements: {
     id: string;
@@ -417,7 +421,8 @@ declare global {
       }>;
       bootstrapAdmin(input: {
         name: string;
-        companyName: string;
+        inviteCode: string;
+        serverUrl?: string;
         username: string;
         password: string;
       }): Promise<{
@@ -435,7 +440,7 @@ declare global {
         licenseStatus: string;
         licenseExpiresAt: string;
       }>;
-      login(input: { username: string; password: string; twoFactorCode?: string }): Promise<{
+      login(input: { username: string; password: string; twoFactorCode?: string; accessProfile?: 'CASHIER' | 'ADMIN' | string }): Promise<{
         id: string;
         name: string;
         username: string;
@@ -452,6 +457,9 @@ declare global {
       }>;
       logout(): Promise<boolean>;
       getSnapshot(): Promise<Snapshot>;
+      savePromotion(input: { id?: string; name: string; scope: 'PRODUCT' | 'CATEGORY'; target: string; rate: string; startsOn: string; endsOn: string; active?: boolean }): Promise<Snapshot>;
+      saveLoyaltySettings(input: { earnRate: string }): Promise<Snapshot>;
+      quoteSale(input: { items: { productId: string; quantity: string; discount: string }[]; customerId?: string; saleDiscount: string; redeemCashback: string }): Promise<{ total: string; promotionDiscount: string; cashbackBalance: string }>;
       openCash(input: { operatorName: string; openingAmount: string }): Promise<Snapshot>;
       closeCash(input: { countedAmount: string }): Promise<{
         snapshot: Snapshot;
@@ -513,10 +521,14 @@ declare global {
         quantity: string;
         reason: string;
       }): Promise<Snapshot>;
+      applyInventoryCountBatch(input: { entries: { productId: string; expected: string; counted: string }[] }): Promise<Snapshot>;
+      getCustomerHistory(input: { customerId: string }): Promise<{ number: number; completedAt: string; total: string; status: 'COMPLETED' | 'CANCELLED'; returnedTotal: string; items: { id: string; name: string; returnableQuantity: string }[] }[]>;
       finalizeSale(input: {
+          operationId?: string;
         items: { productId: string; quantity: string; discount: string }[];
         customerId?: string;
         saleDiscount: string;
+        redeemCashback?: string;
         payments: {
           method: 'CASH' | 'PIX' | 'DEBIT' | 'CREDIT' | 'STORE_CREDIT';
           amount: string;
@@ -751,6 +763,7 @@ declare global {
           gross: string;
           discounts: string;
           averageTicket: string;
+          estimatedMargin: string;
           cancelledSales: number;
           cancelledTotal: string;
         };
@@ -764,10 +777,13 @@ declare global {
           stock: string;
           minimumStock: string;
         }[];
+        dormantProducts: { name: string; sku: string; stock: string; unit: string }[];
+        abc: { name: string; sku: string; quantity: string; total: string; class: string }[];
       }>;
       exportCsv(input: {
         kind: 'PRODUCTS' | 'CUSTOMERS' | 'SALES' | 'INVENTORY';
       }): Promise<{ canceled: boolean; path?: string; count: number }>;
+      exportReport(input: { format: 'CSV' | 'PDF'; from: string; to: string }): Promise<{ canceled: boolean; path?: string }>;
       exportIntegrationPackage(): Promise<{
         canceled: boolean;
         path?: string;

@@ -2,15 +2,16 @@ import { generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { LicensingService } from '../src/modules/licensing/licensing.service';
 
 describe('LicensingService', () => {
   const directories: string[] = [];
-  afterEach(() =>
-    directories.splice(0).forEach((directory) => rmSync(directory, { recursive: true })),
-  );
+  afterEach(() => {
+    vi.useRealTimers();
+    directories.splice(0).forEach((directory) => rmSync(directory, { recursive: true }));
+  });
 
   it('emite, ativa, valida e revoga uma licença vinculada ao dispositivo', () => {
     const directory = mkdtempSync(join(tmpdir(), 'pdv-license-service-'));
@@ -26,13 +27,27 @@ describe('LicensingService', () => {
       LICENSE_PUBLIC_KEY_PATH: publicPath,
     };
     const service = new LicensingService({ get: (key: string) => values[key] } as never);
+    const invite = service.issueInvite('Empresa teste', 7);
+    expect(invite.organizationCode).toMatch(/^EMP-[A-F0-9]{8}$/);
+    expect(service.listInvites()[0]).not.toHaveProperty('codeHash');
+    const deviceFingerprint = 'A'.repeat(64);
+    const installationId = '12345678-1234-1234-1234-123456789012';
+    expect(service.claimInvite({ code: invite.code, installationId, deviceFingerprint }))
+      .toEqual({ organizationCode: invite.organizationCode, companyName: 'Empresa teste' });
+    expect(service.claimInvite({ code: invite.code, installationId, deviceFingerprint }).organizationCode)
+      .toBe(invite.organizationCode);
+    expect(() => service.claimInvite({ code: invite.code,
+      installationId: '87654321-1234-1234-1234-123456789012', deviceFingerprint }))
+      .toThrow('já foi utilizado');
     const issued = service.issue({
       organizationCode: 'EMP-1234ABCD',
       plan: 'PROFESSIONAL',
       expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
       maxActivations: 1,
-      offlineGraceDays: 7,
+      offlineGraceDays: 0,
     });
+    expect(service.list()).toHaveLength(1);
+    expect(service.list()[0]).not.toHaveProperty('activationCodeHash');
     const activated = service.activate({
       activationCode: issued.activationCode,
       organizationCode: 'EMP-1234ABCD',
@@ -40,6 +55,10 @@ describe('LicensingService', () => {
       deviceFingerprint: 'device-1',
     });
     expect(service.validate(activated.token).valid).toBe(true);
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Date.parse(issued.expiresAt) + 1));
+    expect(() => service.validate(activated.token)).toThrow('vencida');
+    vi.useRealTimers();
     expect(() =>
       service.activate({
         activationCode: issued.activationCode,

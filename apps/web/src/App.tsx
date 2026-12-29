@@ -57,7 +57,9 @@ type View =
   | 'payments'
   | 'reports'
   | 'deployment'
+  | 'offers'
   | 'backup';
+type Promotion = { id: string; name: string; scope: 'PRODUCT' | 'CATEGORY'; target: string; rate: string; startsOn: string; endsOn: string; active: boolean };
 type Permission =
   | 'POS_SALE'
   | 'CASH_MANAGE'
@@ -318,6 +320,9 @@ type SuspendedSale = {
   createdAt: string;
 };
 type Snapshot = {
+  promotions: Promotion[];
+  loyaltyEarnRate: string;
+  pendingOperations: { suspendedSales: number; fiscalConfiguration: number; fiscalReady: number };
   cashSession: null | {
     id: string;
     operatorName: string;
@@ -335,7 +340,7 @@ type Snapshot = {
     change: string;
     supplies: string;
     withdrawals: string;
-    expectedAmount: string;
+    expectedAmount: string | null;
     suspendedSales: number;
   };
   cashClosings: {
@@ -362,6 +367,7 @@ type Snapshot = {
     state: string;
     taxpayerIndicator: 'TAXPAYER' | 'EXEMPT' | 'NON_TAXPAYER';
     anonymizedAt: string;
+    cashbackBalance: string;
   }[];
   cashMovements: {
     id: string;
@@ -586,6 +592,7 @@ type Reports = {
     gross: string;
     discounts: string;
     averageTicket: string;
+    estimatedMargin: string;
     cancelledSales: number;
     cancelledTotal: string;
   };
@@ -593,9 +600,14 @@ type Reports = {
   products: { name: string; sku: string; quantity: string; total: string }[];
   daily: { date: string; count: number; total: string }[];
   lowStock: { name: string; sku: string; unit: string; stock: string; minimumStock: string }[];
+  dormantProducts: { name: string; sku: string; stock: string; unit: string }[];
+  abc: { name: string; sku: string; quantity: string; total: string; class: string }[];
 };
 
 const emptySnapshot: Snapshot = {
+  promotions: [],
+  loyaltyEarnRate: '5.00',
+  pendingOperations: { suspendedSales: 0, fiscalConfiguration: 0, fiscalReady: 0 },
   cashSession: null,
   cashSummary: null,
   cashClosings: [],
@@ -909,6 +921,7 @@ const navigation = [
     permission: 'REPORT_VIEW' as Permission,
   },
   { id: 'operators' as const, label: 'Usuários', icon: ShieldCheck, group: 'Sistema', admin: true },
+  { id: 'offers' as const, label: 'Promoções e fidelidade', icon: HandCoins, group: 'Gestão', admin: true },
   {
     id: 'audit' as const,
     label: 'Auditoria',
@@ -957,8 +970,23 @@ const navigationGroups = ['Operação', 'Cadastros', 'Gestão', 'Sistema'] as co
 export function App() {
   const [view, setView] = useState<View>('pos');
   const [snapshot, setSnapshot] = useState<Snapshot>(emptySnapshot);
+  const [online, setOnline] = useState(() => navigator.onLine);
+  useEffect(() => {
+    const update = () => setOnline(navigator.onLine);
+    window.addEventListener('online', update);
+    window.addEventListener('offline', update);
+    return () => {
+      window.removeEventListener('online', update);
+      window.removeEventListener('offline', update);
+    };
+  }, []);
   const [cart, setCart] = useState<CartItem[]>([]);
   const [query, setQuery] = useState('');
+  const [productScan, setProductScan] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('TODAS');
+  const [favorites, setFavorites] = useState<string[]>(() => {
+    try { return JSON.parse(localStorage.getItem('pdv-favorites') ?? '[]'); } catch { return []; }
+  });
   const [dialog, setDialog] = useState<Dialog>(null);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [selectedSale, setSelectedSale] = useState<number | null>(null);
@@ -970,12 +998,18 @@ export function App() {
   const [selectedCustomer, setSelectedCustomer] = useState<Snapshot['customers'][number] | null>(
     null,
   );
+  const [customerHistory, setCustomerHistory] = useState<Record<string, Awaited<ReturnType<NonNullable<Window['pdvDesktop']>['getCustomerHistory']>>>>({});
+  const [historySale, setHistorySale] = useState<Awaited<ReturnType<NonNullable<Window['pdvDesktop']>['getCustomerHistory']>>[number] | null>(null);
   const [customerId, setCustomerId] = useState('');
   const [saleDiscount, setSaleDiscount] = useState(0);
+  const [redeemCashback, setRedeemCashback] = useState(0);
+  const [selectedPromotion, setSelectedPromotion] = useState<Promotion | null>(null);
+  const [promotionScope, setPromotionScope] = useState<'PRODUCT' | 'CATEGORY'>('PRODUCT');
   const [finalizingSale, setFinalizingSale] = useState(false);
   const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const [lastScan, setLastScan] = useState<ScannerFeedback | null>(null);
   const [pendingBarcode, setPendingBarcode] = useState('');
+  const [productDraft, setProductDraft] = useState<{ dialog: 'product' | 'quick-product' | 'edit-product'; values: Record<string, string | boolean>; profileIds: string[] } | null>(null);
   const [scannerFocused, setScannerFocused] = useState(false);
   const [scannerTestResult, setScannerTestResult] = useState<{
     code: string;
@@ -996,6 +1030,7 @@ export function App() {
   const [loadingPrinters, setLoadingPrinters] = useState(false);
   const [testingPrinter, setTestingPrinter] = useState(false);
   const [reports, setReports] = useState<Reports | null>(null);
+  const [topProducts, setTopProducts] = useState<Reports['products']>([]);
   const [securityStatus, setSecurityStatus] = useState<SecurityStatus | null>(null);
   const [deploymentStatus, setDeploymentStatus] = useState<DeploymentStatus | null>(null);
   const [sefazStatus, setSefazStatus] = useState<{
@@ -1012,28 +1047,46 @@ export function App() {
   } | null>(null);
   const [inventoryProductFilter, setInventoryProductFilter] = useState('ALL');
   const [inventoryTypeFilter, setInventoryTypeFilter] = useState('ALL');
+  const [countBatch, setCountBatch] = useState<Record<string, string>>({});
+  const [countApplying, setCountApplying] = useState(false);
   const [fiscalFilter, setFiscalFilter] = useState<'ALL' | 'PENDING' | 'COMPLETE'>('ALL');
   const [auditFilter, setAuditFilter] = useState('ALL');
   const searchRef = useRef<HTMLInputElement>(null);
-  const total = useMemo(
-    () =>
-      Math.max(
-        0,
-        cart.reduce(
-          (sum, item) => sum + numberValue(item.price) * item.quantity - item.discount,
-          0,
-        ) - saleDiscount,
-      ),
-    [cart, saleDiscount],
-  );
+  const saleOperationRef = useRef<string | null>(null);
+  const promotionFor = useCallback((product: Product) => {
+    const today = new Date().toISOString().slice(0, 10);
+    return snapshot.promotions.filter((p) => p.active && p.startsOn <= today && p.endsOn >= today &&
+      (p.scope === 'PRODUCT' ? p.target === product.id : p.target === product.category))
+      .sort((a, b) => numberValue(b.rate) - numberValue(a.rate))[0];
+  }, [snapshot.promotions]);
+  const promoDiscount = useMemo(() => cart.reduce((sum, item) => {
+    const rate = numberValue(promotionFor(item)?.rate ?? '0');
+    return sum + Math.round(Math.round(numberValue(item.price) * 100 * item.quantity) * rate / 10000) / 100;
+  }, 0), [cart, promotionFor]);
+  const subtotalAfterDiscounts = Math.max(0, cart.reduce((sum, item) =>
+    sum + numberValue(item.price) * item.quantity - item.discount, 0) - promoDiscount - saleDiscount);
+  const total = Math.max(0, Math.round((subtotalAfterDiscounts - redeemCashback) * 100) / 100);
+  const selectedCustomerBalance = numberValue(snapshot.customers.find((customer) => customer.id === customerId)?.cashbackBalance ?? '0');
   const filtered = useMemo(() => {
     const term = query.trim().toLowerCase();
     return snapshot.products
       .filter(
         (p) => !term || [p.name, p.sku, p.barcode].some((v) => v.toLowerCase().includes(term)),
       )
+      .filter((p) => categoryFilter === 'TODAS' || p.category === categoryFilter)
       .filter((p) => p.active);
-  }, [query, snapshot.products]);
+  }, [categoryFilter, query, snapshot.products]);
+  const categories = useMemo(
+    () => Array.from(new Set(snapshot.products.filter((p) => p.active && p.category).map((p) => p.category))).sort(),
+    [snapshot.products],
+  );
+  function toggleFavorite(id: string) {
+    setFavorites((current) => {
+      const next = current.includes(id) ? current.filter((value) => value !== id) : [...current, id];
+      localStorage.setItem('pdv-favorites', JSON.stringify(next));
+      return next;
+    });
+  }
   const inventorySummary = useMemo(() => {
     const controlled = snapshot.products.filter((product) => product.tracksInventory);
     return {
@@ -1049,6 +1102,19 @@ export function App() {
       ),
     };
   }, [snapshot.products]);
+  const lowStockSuggestions = snapshot.products.filter((product) => product.active && product.tracksInventory && numberValue(product.minimumStock) > 0 && numberValue(product.stock) <= numberValue(product.minimumStock));
+  const countDifferences = snapshot.products.filter((product) => product.tracksInventory && countBatch[product.id] !== undefined && countBatch[product.id] !== '' && Number.isFinite(Number(countBatch[product.id])) && Number(countBatch[product.id]) >= 0 && Math.abs(Number(countBatch[product.id]) - numberValue(product.stock)) > 0.00001);
+  async function applyCountBatch() {
+    if (!countDifferences.length || countApplying || !confirm(`Aplicar ${countDifferences.length} divergência(s) de estoque?`)) return;
+    setCountApplying(true);
+    try {
+      setSnapshot(await window.pdvDesktop!.applyInventoryCountBatch({ entries: countDifferences.map((product) => ({ productId: product.id, expected: product.stock, counted: countBatch[product.id]! })) }));
+      setCountBatch({});
+      setNotice({ kind: 'ok', text: `${countDifferences.length} divergência(s) de inventário aplicadas.` });
+    } catch (error) {
+      showError(error);
+    } finally { setCountApplying(false); }
+  }
   const filteredInventoryMovements = useMemo(
     () =>
       snapshot.inventoryMovements.filter((movement) => {
@@ -1166,14 +1232,21 @@ export function App() {
       }
       if (event.key === 'F4' && cart.length) {
         event.preventDefault();
-        setDialog('payment');
+        void openPayment();
+      }
+      if (event.key === 'F8') {
+        event.preventDefault();
+        if (can('CASH_MANAGE')) {
+          if (snapshot.cashSession) requestCloseCash();
+          else setDialog('open-cash');
+        }
       }
       if (event.key === 'Escape' && cart.length && confirm('Descartar a venda atual?'))
         resetCurrentSale();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cart.length, dialog]);
+  }, [cart, dialog, snapshot.cashSession, customerId, saleDiscount, redeemCashback, total, promoDiscount]);
   useEffect(() => {
     if (view === 'printing' && authMode === 'app') void refreshPrinters();
   }, [view, authMode]);
@@ -1190,6 +1263,16 @@ export function App() {
       void window.pdvDesktop?.getReports({ from, to }).then(setReports).catch(showError);
     }
   }, [view, authMode, reports]);
+  useEffect(() => {
+    if (view !== 'pos' || authMode !== 'app') return;
+    const to = new Date().toISOString().slice(0, 10);
+    const from = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+    let active = true;
+    void window.pdvDesktop?.getReports({ from, to }).then((data) => {
+      if (active) setTopProducts([...data.products].sort((a, b) => numberValue(b.quantity) - numberValue(a.quantity)).slice(0, 8));
+    }).catch(showError);
+    return () => { active = false; };
+  }, [view, authMode, snapshot.recentSales]);
 
   function showError(error: unknown) {
     const raw = error instanceof Error ? error.message : String(error);
@@ -1213,6 +1296,7 @@ export function App() {
               username: String(data.username),
               password: String(data.password),
               twoFactorCode: String(data.twoFactorCode ?? ''),
+              accessProfile: String(data.accessProfile ?? ''),
             });
       setCurrentUser(user);
       setAuthMode('app');
@@ -1229,9 +1313,11 @@ export function App() {
     resetCurrentSale();
   }
   function resetCurrentSale() {
+    saleOperationRef.current = null;
     setCart([]);
     setCustomerId('');
     setSaleDiscount(0);
+    setRedeemCashback(0);
     setSelectedProduct(null);
   }
   function discardCurrentSale() {
@@ -1405,9 +1491,15 @@ export function App() {
   async function submitProduct(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(event.currentTarget));
+    const barcode = String(data.barcode ?? '').trim();
+    if (barcode && snapshot.products.some((product) => product.barcode === barcode)) {
+      setNotice({ kind: 'error', text: `Código de barras ${barcode} já cadastrado.` });
+      return;
+    }
     try {
       setSnapshot(await window.pdvDesktop!.createProduct(data as never));
       setDialog(null);
+      setProductDraft(null);
       setPendingBarcode('');
       setNotice({ kind: 'ok', text: 'Produto cadastrado e disponível para venda.' });
     } catch (error) {
@@ -1417,6 +1509,11 @@ export function App() {
   async function submitProductUpdate(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(event.currentTarget));
+    const barcode = String(data.barcode ?? '').trim();
+    if (barcode && snapshot.products.some((product) => product.id !== selectedProduct?.id && product.barcode === barcode)) {
+      setNotice({ kind: 'error', text: `Código de barras ${barcode} já cadastrado.` });
+      return;
+    }
     try {
       setSnapshot(
         await window.pdvDesktop!.updateProduct({
@@ -1425,6 +1522,7 @@ export function App() {
         } as never),
       );
       setDialog(null);
+      setProductDraft(null);
       setSelectedProduct(null);
       setNotice({ kind: 'ok', text: 'Cadastro comercial do produto atualizado.' });
     } catch (error) {
@@ -1471,7 +1569,13 @@ export function App() {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(event.currentTarget));
     try {
-      setSnapshot(await window.pdvDesktop!.createCustomer(data as never));
+      const previousIds = new Set(snapshot.customers.map((customer) => customer.id));
+      const updated = await window.pdvDesktop!.createCustomer(data as never);
+      setSnapshot(updated);
+      if (view === 'pos') {
+        const created = updated.customers.find((customer) => !previousIds.has(customer.id));
+        if (created) { setCustomerId(created.id); setRedeemCashback(0); }
+      }
       setDialog(null);
       setNotice({ kind: 'ok', text: 'Cliente cadastrado.' });
     } catch (error) {
@@ -1752,6 +1856,13 @@ export function App() {
     } catch (error) {
       showError(error);
     }
+  }
+  async function exportReport(format: 'CSV' | 'PDF') {
+    if (!reports) return;
+    try {
+      const result = await window.pdvDesktop!.exportReport({ format, ...reports.period });
+      if (!result.canceled) setNotice({ kind: 'ok', text: `Relatório exportado para ${result.path}` });
+    } catch (error) { showError(error); }
   }
   async function exportIntegrationPackage() {
     try {
@@ -2068,8 +2179,13 @@ export function App() {
     event.preventDefault();
     const data = Object.fromEntries(new FormData(event.currentTarget));
     try {
-      setSnapshot(await window.pdvDesktop!.createFiscalProfile(data as never));
-      setDialog(null);
+      const updated = await window.pdvDesktop!.createFiscalProfile(data as never);
+      setSnapshot(updated);
+      const created = updated.fiscalProfiles.find((profile) => !productDraft?.profileIds.includes(profile.id) && profile.name === String(data.name));
+      if (productDraft) {
+        setProductDraft({ ...productDraft, values: { ...productDraft.values, fiscalProfileId: created?.id ?? String(productDraft.values.fiscalProfileId ?? '') } });
+        setDialog(productDraft.dialog);
+      } else setDialog(null);
       setNotice({
         kind: 'ok',
         text: 'Perfil tributário criado e pronto para vincular aos produtos.',
@@ -2077,6 +2193,16 @@ export function App() {
     } catch (error) {
       showError(error);
     }
+  }
+  function createProfileFromProduct(dialogType: 'product' | 'quick-product' | 'edit-product', form: HTMLFormElement) {
+    const values: Record<string, string | boolean> = {};
+    for (const control of Array.from(form.elements)) {
+      if ((control instanceof HTMLInputElement || control instanceof HTMLSelectElement || control instanceof HTMLTextAreaElement) && control.name) {
+        values[control.name] = control instanceof HTMLInputElement && control.type === 'checkbox' ? control.checked : control.value;
+      }
+    }
+    setProductDraft({ dialog: dialogType, values, profileIds: snapshot.fiscalProfiles.map((profile) => profile.id) });
+    setDialog('tax-profile');
   }
   async function toggleFiscalProfile(profile: FiscalProfile) {
     try {
@@ -2200,7 +2326,7 @@ export function App() {
   }
   async function submitSaleReturn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const sale = snapshot.recentSales.find((item) => item.number === selectedSale);
+    const sale = historySale ?? snapshot.recentSales.find((item) => item.number === selectedSale);
     if (!sale) return;
     const data = new FormData(event.currentTarget);
     const items = sale.items
@@ -2217,6 +2343,8 @@ export function App() {
         items,
       });
       setSnapshot(result.snapshot);
+      setHistorySale(null);
+      if (selectedCustomer) setCustomerHistory((current) => { const next = { ...current }; delete next[selectedCustomer.id]; return next; });
       setDialog(null);
       setNotice({
         kind: 'ok',
@@ -2235,7 +2363,7 @@ export function App() {
       (sum, item) => sum + numberValue(item.price) * item.quantity - item.discount,
       0,
     );
-    if (value > gross)
+    if (value > gross - promoDiscount)
       return setNotice({ kind: 'error', text: 'Desconto maior que o valor da venda.' });
     setSaleDiscount(value);
     setDialog(null);
@@ -2247,18 +2375,41 @@ export function App() {
     );
     const item = cart.find((current) => current.id === selectedProduct?.id);
     if (!item) return;
-    if (value > numberValue(item.price) * item.quantity)
+    const promotionRate = numberValue(promotionFor(item)?.rate ?? '0');
+    const promotionAmount = Math.round(Math.round(numberValue(item.price) * item.quantity * 100) * promotionRate / 10000) / 100;
+    if (value > numberValue(item.price) * item.quantity - promotionAmount)
       return setNotice({ kind: 'error', text: 'Desconto maior que o valor do item.' });
     setCart((all) =>
       all.map((current) => (current.id === item.id ? { ...current, discount: value } : current)),
     );
     setDialog(null);
   }
+  async function openPayment() {
+    if (!cart.length || total <= 0) return;
+    try {
+      const quote = await window.pdvDesktop!.quoteSale({
+        items: cart.map((item) => ({ productId: item.id, quantity: String(item.quantity), discount: item.discount.toFixed(2) })),
+        customerId: customerId || undefined,
+        saleDiscount: saleDiscount.toFixed(2),
+        redeemCashback: redeemCashback.toFixed(2),
+      });
+      if (Math.round(numberValue(quote.total) * 100) !== Math.round(total * 100) ||
+          Math.round(numberValue(quote.promotionDiscount) * 100) !== Math.round(promoDiscount * 100)) {
+        setSnapshot(await window.pdvDesktop!.getSnapshot());
+        setNotice({ kind: 'error', text: 'Valores da venda foram atualizados. Confira o total antes de receber.' });
+        return;
+      }
+      setDialog('payment');
+    } catch (error) { showError(error); }
+  }
+
   async function submitPayment(payments: PaymentDraft[]) {
     if (finalizingSale) return;
+    saleOperationRef.current ??= crypto.randomUUID();
     setFinalizingSale(true);
     try {
       const result = await window.pdvDesktop!.finalizeSale({
+        operationId: saleOperationRef.current,
         items: cart.map((i) => ({
           productId: i.id,
           quantity: String(i.quantity),
@@ -2266,6 +2417,7 @@ export function App() {
         })),
         customerId: customerId || undefined,
         saleDiscount: saleDiscount.toFixed(2),
+        redeemCashback: redeemCashback.toFixed(2),
         payments: payments.map(
           ({
             method,
@@ -2302,6 +2454,34 @@ export function App() {
     } finally {
       setFinalizingSale(false);
     }
+  }
+  async function submitPromotion(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    try {
+      setSnapshot(await window.pdvDesktop!.savePromotion({
+        id: selectedPromotion?.id,
+        name: String(data.get('name') ?? ''),
+        scope: promotionScope,
+        target: String(data.get('target') ?? ''),
+        rate: String(data.get('rate') ?? ''),
+        startsOn: String(data.get('startsOn') ?? ''),
+        endsOn: String(data.get('endsOn') ?? ''),
+        active: data.get('active') === 'on',
+      }));
+      setSelectedPromotion(null);
+      form.reset();
+      setNotice({ kind: 'ok', text: 'Promoção salva.' });
+    } catch (error) { showError(error); }
+  }
+  async function submitLoyaltySettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    try {
+      const data = new FormData(event.currentTarget);
+      setSnapshot(await window.pdvDesktop!.saveLoyaltySettings({ earnRate: String(data.get('earnRate') ?? '') }));
+      setNotice({ kind: 'ok', text: 'Taxa de cashback salva.' });
+    } catch (error) { showError(error); }
   }
 
   const title = navigation.find((item) => item.id === view)?.label ?? '';
@@ -2361,9 +2541,29 @@ export function App() {
             <h1>{title}</h1>
           </div>
           <div className="user-session">
-            <span className={`cash-state ${snapshot.cashSession ? 'open' : ''}`}>
-              {snapshot.cashSession ? 'Caixa aberto' : 'Caixa fechado'}
+            <span className={`cash-state ${online ? 'open' : ''}`} title="Estado da conexão do computador; as vendas são gravadas localmente">
+              {online ? 'Conexão disponível' : 'Sem conexão · operação local'}
             </span>
+            <details className="pending-operations">
+              <summary>Pendências locais: {snapshot.pendingOperations.suspendedSales + snapshot.pendingOperations.fiscalConfiguration + snapshot.pendingOperations.fiscalReady + (cart.length ? 1 : 0)}</summary>
+              <div>
+                <p>Vendas e cashback são gravados neste computador ao concluir.</p>
+                <button type="button" onClick={() => setView('pos')}>Venda atual ainda não concluída: {cart.length ? `${cart.length} item(ns)` : 'nenhuma'}</button>
+                <button type="button" onClick={() => setView('pos')}>Vendas suspensas: {snapshot.pendingOperations.suspendedSales}</button>
+                {can('FISCAL_MANAGE') && <button type="button" onClick={() => setView('fiscal')}>Documentos fiscais com configuração pendente: {snapshot.pendingOperations.fiscalConfiguration}</button>}
+                {can('FISCAL_MANAGE') && <button type="button" onClick={() => setView('fiscal')}>Documentos fiscais prontos localmente: {snapshot.pendingOperations.fiscalReady}</button>}
+                <small>Documentos prontos ainda aguardam a etapa fiscal externa.</small>
+              </div>
+            </details>
+            {can('CASH_MANAGE') ? (
+              <button type="button" className={`cash-state cash-shortcut ${snapshot.cashSession ? 'open' : ''}`}
+                onClick={() => snapshot.cashSession ? requestCloseCash() : setDialog('open-cash')}
+                title={snapshot.cashSession ? 'Conferir e fechar caixa (F8)' : 'Abrir caixa (F8)'}>
+                {snapshot.cashSession ? 'Conferir caixa' : 'Abrir caixa'} <kbd>F8</kbd>
+              </button>
+            ) : <span className={`cash-state ${snapshot.cashSession ? 'open' : ''}`}>
+              {snapshot.cashSession ? 'Caixa aberto' : 'Caixa fechado'}
+            </span>}
             {view !== 'pos' && (
               <button className="back-to-pos" onClick={() => setView('pos')} title="Voltar ao PDV">
                 <ShoppingBasket size={17} />
@@ -2447,6 +2647,12 @@ export function App() {
                   </div>
                 )}
               </div>
+              <div className="pos-quick-metrics" aria-label="Resumo operacional">
+                <div><small>Vendas hoje</small><strong>{snapshot.cashSummary?.salesCount ?? 0}</strong></div>
+                <div><small>Faturamento</small><strong>{money(snapshot.cashSummary?.salesTotal ?? '0')}</strong></div>
+                <div className={(inventorySummary.lowStock > 0 ? 'attention' : '')}><small>Estoque baixo</small><strong>{inventorySummary.lowStock}</strong></div>
+                <div><small>Suspensas</small><strong>{snapshot.suspendedSales.length}</strong></div>
+              </div>
               <div className="section-title">
                 <div>
                   <small>CATÁLOGO</small>
@@ -2454,6 +2660,36 @@ export function App() {
                 </div>
                 <span>{filtered.length} item(ns)</span>
               </div>
+              {categories.length > 0 && (
+                <div className="category-filters" aria-label="Filtrar por categoria">
+                  {['TODAS', ...categories].map((category) => (
+                    <button
+                      key={category}
+                      type="button"
+                      className={categoryFilter === category ? 'active' : ''}
+                      onClick={() => setCategoryFilter(category)}
+                    >
+                      {category === 'TODAS' ? 'Todas' : category}
+                    </button>
+                  ))}
+                </div>
+              )}
+              {favorites.length > 0 && snapshot.cashSession && (
+                <div className="favorite-products" aria-label="Produtos favoritos">
+                  {snapshot.products.filter((p) => p.active && favorites.includes(p.id)).map((p) => (
+                    <button key={p.id} type="button" onClick={() => addProduct(p)}>{p.name}</button>
+                  ))}
+                </div>
+              )}
+              {snapshot.cashSession && topProducts.length > 0 && (
+                <div className="favorite-products" aria-label="Mais vendidos nos últimos 30 dias">
+                  <strong>Mais vendidos · 30 dias</strong>
+                  {topProducts.map((item) => {
+                    const product = snapshot.products.find((candidate) => candidate.sku === item.sku && candidate.active);
+                    return product ? <button key={product.id} type="button" disabled={product.tracksInventory && numberValue(product.stock) <= 0} onClick={() => addProduct(product)}>{product.name}</button> : null;
+                  })}
+                </div>
+              )}
               {!snapshot.cashSession ? (
                 <Empty
                   icon={Banknote}
@@ -2473,22 +2709,13 @@ export function App() {
               ) : (
                 <div className="product-list">
                   {filtered.map((p) => (
-                    <button
-                      key={p.id}
-                      onClick={() => addProduct(p)}
-                      disabled={p.tracksInventory && numberValue(p.stock) <= 0}
-                    >
-                      <span>
-                        <strong>{p.name}</strong>
-                        <small>
-                          {p.sku} ·{' '}
-                          {p.tracksInventory
-                            ? `Estoque ${p.stock} ${p.unit}`
-                            : 'Sem controle de estoque'}
-                        </small>
-                      </span>
-                      <b>{money(p.price)}</b>
-                    </button>
+                    <div className="catalog-product" key={p.id}>
+                      <button onClick={() => addProduct(p)} disabled={p.tracksInventory && numberValue(p.stock) <= 0}>
+                        <span><strong>{p.name}</strong><small>{p.sku} · {p.tracksInventory ? `Estoque ${p.stock} ${p.unit}` : 'Sem controle de estoque'}</small></span>
+                        <b>{money(p.price)}</b>
+                      </button>
+                      <button className="favorite-toggle" type="button" aria-label={`${favorites.includes(p.id) ? 'Remover' : 'Adicionar'} ${p.name} dos favoritos`} onClick={() => toggleFavorite(p.id)}>{favorites.includes(p.id) ? '★' : '☆'}</button>
+                    </div>
                   ))}
                 </div>
               )}
@@ -2513,7 +2740,7 @@ export function App() {
               <div className="sale-context">
                 <select
                   value={customerId}
-                  onChange={(e) => setCustomerId(e.target.value)}
+                  onChange={(e) => { setCustomerId(e.target.value); setRedeemCashback(0); }}
                   aria-label="Cliente da venda"
                 >
                   <option value="">Consumidor não identificado</option>
@@ -2524,6 +2751,7 @@ export function App() {
                     </option>
                   ))}
                 </select>
+                {can('CUSTOMER_MANAGE') && <button type="button" onClick={() => setDialog('customer')}>+ Cliente</button>}
                 <button type="button" onClick={() => setDialog('discount')} disabled={!cart.length}>
                   Desconto {saleDiscount > 0 ? money(saleDiscount) : ''}
                 </button>
@@ -2599,14 +2827,21 @@ export function App() {
                   ))
                 )}
               </div>
+              {promoDiscount > 0 && <p className="hint">Promoções aplicadas: {money(promoDiscount)}. O melhor desconto ativo por item é aplicado automaticamente.</p>}
+              {customerId && <div className="loyalty-redeem">
+                <label htmlFor="redeem-cashback">Cashback disponível: {money(selectedCustomerBalance)}</label>
+                <input id="redeem-cashback" type="number" min="0" max={Math.max(0, Math.min(selectedCustomerBalance, subtotalAfterDiscounts)).toFixed(2)} step="0.01"
+                  value={redeemCashback} onChange={(event) => setRedeemCashback(Number(event.target.value) || 0)} />
+                <small>Resgate nesta venda · ganho: {snapshot.loyaltyEarnRate}% sobre o valor pago.</small>
+              </div>}
               <div className="total">
                 <span>Total</span>
                 <strong>{money(total)}</strong>
               </div>
               <button
                 className="primary"
-                disabled={!cart.length}
-                onClick={() => setDialog('payment')}
+                disabled={!cart.length || total <= 0 || redeemCashback < 0 || redeemCashback > selectedCustomerBalance || redeemCashback > subtotalAfterDiscounts}
+                onClick={() => void openPayment()}
               >
                 Receber pagamento <kbd>F4</kbd>
               </button>
@@ -2620,6 +2855,25 @@ export function App() {
             action="Novo produto"
             onAction={() => setDialog('product')}
           >
+            <form className="product-scan-form" onSubmit={(event) => {
+              event.preventDefault();
+              const code = productScan.trim();
+              if (!code) return;
+              const existing = snapshot.products.find((product) => product.barcode === code);
+              if (existing) {
+                setSelectedProduct(existing);
+                setDialog('edit-product');
+                setNotice({ kind: 'ok', text: `Código já cadastrado para ${existing.name}.` });
+              } else {
+                setPendingBarcode(code);
+                setDialog('quick-product');
+              }
+              setProductScan('');
+            }}>
+              <ScanBarcode size={20} aria-hidden="true" />
+              <input aria-label="Ler ou digitar código de barras para cadastrar produto" placeholder="Leia ou digite o código e pressione Enter" value={productScan} onChange={(event) => setProductScan(event.target.value)} />
+              <button className="secondary" type="submit">Localizar ou cadastrar</button>
+            </form>
             <div className="metric-grid stock-metrics">
               <Metric label="Produtos ativos" value={String(inventorySummary.active)} />
               <Metric label="Com controle de saldo" value={String(inventorySummary.controlled)} />
@@ -2652,6 +2906,18 @@ export function App() {
                     <span>{customer.phone}</span>
                     <span>{customer.email}</span>
                     <div className="customer-actions">
+                      <details onToggle={(event) => { if (event.currentTarget.open && !customerHistory[customer.id]) void window.pdvDesktop!.getCustomerHistory({ customerId: customer.id }).then((history) => setCustomerHistory((current) => ({ ...current, [customer.id]: history }))).catch(showError); }}>
+                        <summary>Compras</summary>
+                        {(customerHistory[customer.id] ?? []).map((sale) => (
+                          <div key={sale.number}>
+                            Venda #{sale.number} · {dateTime(sale.completedAt)} · {money(sale.total)}
+                            {can('SALES_OVERRIDE') && sale.status === 'COMPLETED' && sale.items.some((item) => numberValue(item.returnableQuantity) > 0) && (
+                              <button className="secondary small" onClick={() => { setSelectedCustomer(customer); setHistorySale(sale); setSelectedSale(sale.number); setDialog('return-sale'); }}>Devolver</button>
+                            )}
+                          </div>
+                        ))}
+                        {customerHistory[customer.id]?.length === 0 && <small>Nenhuma compra vinculada.</small>}
+                      </details>
                       {can('CUSTOMER_PRIVACY') && !customer.anonymizedAt && (
                         <>
                           <button
@@ -2821,6 +3087,27 @@ export function App() {
               <Metric label="Abaixo do mínimo" value={String(inventorySummary.lowStock)} />
               <Metric label="Valor pelo custo" value={money(inventorySummary.value)} />
             </div>
+            <section className="ledger-panel">
+              <h3>Alertas e sugestão de compra</h3>
+              <p>Reposição sugerida para atingir o estoque mínimo. Revise a quantidade antes de comprar.</p>
+              {lowStockSuggestions.length ? lowStockSuggestions.map((product) => (
+                <div className="data-row" key={product.id}>
+                  <strong>{product.name}</strong> · saldo {product.stock} {product.unit} · mínimo {product.minimumStock} · sugerido {Math.max(0, numberValue(product.minimumStock) - numberValue(product.stock)).toFixed(4)} {product.unit}
+                </div>
+              )) : <p>Nenhum produto abaixo do mínimo.</p>}
+            </section>
+            <section className="ledger-panel">
+              <h3>Contagem por lote</h3>
+              <p>Preencha somente os itens contados. Confira as divergências antes de aplicar.</p>
+              {snapshot.products.filter((product) => product.active && product.tracksInventory).map((product) => (
+                <label className="data-row" key={product.id}>
+                  <strong>{product.sku} · {product.name}</strong> · sistema {product.stock} {product.unit}
+                  <input type="number" min="0" step="0.0001" placeholder="Contagem" value={countBatch[product.id] ?? ''} onChange={(event) => setCountBatch((current) => ({ ...current, [product.id]: event.target.value }))} />
+                  {countBatch[product.id] !== undefined && countBatch[product.id] !== '' && <span>Diferença: {(Number(countBatch[product.id]) - numberValue(product.stock)).toFixed(4)}</span>}
+                </label>
+              ))}
+              <button className="primary" type="button" disabled={!countDifferences.length || countApplying} onClick={() => void applyCountBatch()}>Aplicar {countDifferences.length} divergência(s)</button>
+            </section>
             <ProductTable
               products={snapshot.products}
               stockAction={(p) => {
@@ -3122,11 +3409,11 @@ export function App() {
                     Aberto em {dateTime(snapshot.cashSession.openedAt)} · Fundo inicial:{' '}
                     <strong>{money(snapshot.cashSession.openingAmount)}</strong>
                   </p>
-                  <div className="cash-highlight">
+                  {snapshot.cashSummary?.expectedAmount && <div className="cash-highlight">
                     <small>Saldo esperado agora</small>
                     <strong>{money(snapshot.cashSummary?.expectedAmount ?? snapshot.cashSession.openingAmount)}</strong>
                     <span>Valor de referência para a conferência no fechamento. Vendas digitais não entram neste saldo físico.</span>
-                  </div>
+                  </div>}
                   <div className="cash-actions">
                     <button className="primary compact" onClick={requestCloseCash}>
                       Fechar e conferir caixa
@@ -3139,7 +3426,7 @@ export function App() {
                     </button>
                   </div>
                 </div>
-                <div className="cash-metrics">
+                {snapshot.cashSummary?.expectedAmount && <div className="cash-metrics">
                   <Metric label="Vendas no turno" value={String(snapshot.cashSummary?.salesCount ?? 0)} />
                   <Metric label="Total vendido" value={money(snapshot.cashSummary?.salesTotal ?? '0')} />
                   <Metric label="Recebido em dinheiro" value={money(snapshot.cashSummary?.cashSales ?? '0')} />
@@ -3147,8 +3434,8 @@ export function App() {
                   <Metric label="Recebimentos" value={money(snapshot.cashSummary?.receivableCash ?? '0')} />
                   <Metric label="Suprimentos" value={money(snapshot.cashSummary?.supplies ?? '0')} />
                   <Metric label="Sangrias" value={money(snapshot.cashSummary?.withdrawals ?? '0')} />
-                </div>
-                <div className="cash-breakdown">
+                </div>}
+                {snapshot.cashSummary?.expectedAmount && <div className="cash-breakdown">
                   <header>
                     <div>
                       <small>COMPOSIÇÃO DO SALDO</small>
@@ -3166,7 +3453,7 @@ export function App() {
                     <span>− Sangrias <b>{money(snapshot.cashSummary?.withdrawals ?? '0')}</b></span>
                     <span>− Devoluções em dinheiro <b>{money(snapshot.cashSummary?.cashReturns ?? '0')}</b></span>
                   </div>
-                </div>
+                </div>}
                 <div className="cash-movements">
                   <header><strong>Últimas movimentações</strong><small>Mais recentes primeiro</small></header>
                   {snapshot.cashEvents.length ? snapshot.cashEvents.map((movement) => (
@@ -3338,6 +3625,11 @@ export function App() {
             action="Novo perfil fiscal"
             onAction={() => setDialog('tax-profile')}
           >
+            <section className="fiscal-audit-panel">
+              <h3>Regime tributário da empresa</h3>
+              <p>Atual: {snapshot.company.taxRegime === '1' ? 'Simples Nacional' : snapshot.company.taxRegime === '2' ? 'Simples — excesso de sublimite' : snapshot.company.taxRegime === '3' ? 'Regime Normal' : 'Não selecionado'}. Os códigos e alíquotas são definidos nos perfis vinculados aos produtos.</p>
+              {can('COMPANY_MANAGE') && <button type="button" className="secondary small" onClick={() => setView('company')}>Selecionar regime da empresa</button>}
+            </section>
             <section className="fiscal-pipeline" aria-label="Etapas da emissão fiscal">
               <div className="pipeline-step complete">
                 <b>01</b>
@@ -3677,6 +3969,43 @@ export function App() {
             </p>
           </Page>
         )}
+        {view === 'offers' && currentUser?.role === 'ADMIN' && <Page title="Promoções e fidelidade" description="Regras locais aplicadas automaticamente ao finalizar a venda.">
+          <div className="commercial-grid">
+            <section className="commercial-card">
+              <h2>{selectedPromotion ? 'Editar promoção' : 'Nova promoção'}</h2>
+              <form key={selectedPromotion?.id ?? 'new'} onSubmit={submitPromotion}>
+                <label>Nome<input name="name" required minLength={3} maxLength={80} defaultValue={selectedPromotion?.name ?? ''} /></label>
+                <label>Aplicar a<select name="scope" value={promotionScope} onChange={(event) => setPromotionScope(event.target.value as 'PRODUCT' | 'CATEGORY')}>
+                  <option value="PRODUCT">Produto</option><option value="CATEGORY">Categoria</option>
+                </select></label>
+                <label>{promotionScope === 'PRODUCT' ? 'Produto' : 'Categoria'}<select name="target" required defaultValue={selectedPromotion?.target ?? ''} key={`${selectedPromotion?.id ?? 'new'}-${promotionScope}`}>
+                  <option value="">Selecione</option>
+                  {promotionScope === 'PRODUCT' ? snapshot.products.map((p) => <option key={p.id} value={p.id}>{p.name} · {p.sku}</option>) :
+                    categories.map((category) => <option key={category} value={category}>{category}</option>)}
+                </select></label>
+                <label>Desconto (%)<input name="rate" type="number" min="0.01" max="99.99" step="0.01" required defaultValue={selectedPromotion?.rate ?? '5.00'} /></label>
+                <label>Início<input name="startsOn" type="date" required defaultValue={selectedPromotion?.startsOn ?? new Date().toISOString().slice(0, 10)} /></label>
+                <label>Fim<input name="endsOn" type="date" required defaultValue={selectedPromotion?.endsOn ?? new Date().toISOString().slice(0, 10)} /></label>
+                <label className="commercial-check"><input name="active" type="checkbox" defaultChecked={selectedPromotion?.active ?? true} /> Ativa</label>
+                <div className="commercial-actions"><button className="primary" type="submit">Salvar promoção</button>{selectedPromotion && <button type="button" onClick={() => { setSelectedPromotion(null); setPromotionScope('PRODUCT'); }}>Cancelar edição</button>}</div>
+              </form>
+            </section>
+            <section className="commercial-card">
+              <h2>Cashback local</h2>
+              <p>O cliente acumula crédito após a venda e pode usá-lo em uma compra futura. Devoluções e cancelamentos ajustam o saldo.</p>
+              <form key={snapshot.loyaltyEarnRate} onSubmit={submitLoyaltySettings}>
+                <label>Crédito sobre o valor pago (%)<input name="earnRate" type="number" min="0" max="100" step="0.01" required defaultValue={snapshot.loyaltyEarnRate} /></label>
+                <button className="primary" type="submit">Salvar taxa</button>
+              </form>
+              <h3>Promoções cadastradas</h3>
+              <div className="commercial-list">{snapshot.promotions.length ? snapshot.promotions.map((promo) => <article key={promo.id}>
+                <strong>{promo.name} · {promo.rate}%</strong>
+                <span>{promo.scope === 'PRODUCT' ? snapshot.products.find((p) => p.id === promo.target)?.name ?? 'Produto removido' : promo.target} · {promo.startsOn} a {promo.endsOn} · {promo.active ? 'Ativa' : 'Inativa'}</span>
+                <button type="button" onClick={() => { setSelectedPromotion(promo); setPromotionScope(promo.scope); }}>Editar</button>
+              </article>) : <p>Nenhuma promoção cadastrada.</p>}</div>
+            </section>
+          </div>
+        </Page>}
         {view === 'operators' && currentUser?.role === 'ADMIN' && (
           <Page
             title="Usuários e permissões"
@@ -4125,10 +4454,16 @@ export function App() {
             </form>
             {reports && (
               <>
+                <div className="report-filter">
+                  <button className="secondary small" onClick={() => void exportReport('CSV')}>Exportar CSV</button>
+                  <button className="secondary small" onClick={() => void exportReport('PDF')}>Exportar PDF</button>
+                </div>
+                <p className="field-help">Margem bruta estimada com o custo atual dos produtos. A curva ABC considera o faturamento dos produtos no período.</p>
                 <div className="metric-grid">
                   <Metric label="Vendas concluídas" value={String(reports.summary.sales)} />
                   <Metric label="Faturamento" value={money(reports.summary.gross)} />
                   <Metric label="Ticket médio" value={money(reports.summary.averageTicket)} />
+                  <Metric label="Margem bruta estimada" value={money(reports.summary.estimatedMargin)} />
                   <Metric label="Descontos" value={money(reports.summary.discounts)} />
                   <Metric label="Cancelamentos" value={String(reports.summary.cancelledSales)} />
                   <Metric label="Valor cancelado" value={money(reports.summary.cancelledTotal)} />
@@ -4168,6 +4503,10 @@ export function App() {
                       `${row.stock} / ${row.minimumStock} ${row.unit}`,
                     ])}
                   />
+                  <ReportTable title="Curva ABC" headers={['Produto', 'Classe', 'Total']}
+                    rows={reports.abc.map((row) => [`${row.name} · ${row.sku}`, row.class, money(row.total)])} />
+                  <ReportTable title="Produtos sem venda no período" headers={['Produto', 'Saldo']}
+                    rows={reports.dormantProducts.map((row) => [`${row.name} · ${row.sku}`, `${row.stock} ${row.unit}`])} />
                 </div>
               </>
             )}
@@ -4480,7 +4819,7 @@ export function App() {
         </div>
       )}
       {dialog && (
-        <Modal title={dialogTitle(dialog)} onClose={() => setDialog(null)}>
+        <Modal title={dialogTitle(dialog)} onClose={() => { setDialog(null); setProductDraft(null); }}>
           {dialog === 'open-cash' && (
             <Form onSubmit={submitOpenCash} submit="Abrir caixa">
               <p className="selected">
@@ -4502,23 +4841,32 @@ export function App() {
           )}
           {dialog === 'product' && (
             <ProductForm
+              products={snapshot.products}
               profiles={snapshot.fiscalProfiles.filter((profile) => profile.active)}
+              draft={productDraft?.dialog === 'product' ? productDraft.values : undefined}
+              onCreateProfile={(form) => createProfileFromProduct('product', form)}
               onSubmit={submitProduct}
             />
           )}
           {dialog === 'quick-product' && (
             <ProductForm
+              products={snapshot.products}
               initialBarcode={pendingBarcode}
               profiles={snapshot.fiscalProfiles.filter((profile) => profile.active)}
+              draft={productDraft?.dialog === 'quick-product' ? productDraft.values : undefined}
+              onCreateProfile={(form) => createProfileFromProduct('quick-product', form)}
               onSubmit={submitProduct}
             />
           )}
           {dialog === 'edit-product' && selectedProduct && (
             <ProductForm
+              products={snapshot.products}
               product={selectedProduct}
               profiles={snapshot.fiscalProfiles.filter(
                 (profile) => profile.active || profile.id === selectedProduct.fiscalProfileId,
               )}
+              draft={productDraft?.dialog === 'edit-product' ? productDraft.values : undefined}
+              onCreateProfile={(form) => createProfileFromProduct('edit-product', form)}
               onSubmit={submitProductUpdate}
             />
           )}
@@ -4560,9 +4908,10 @@ export function App() {
           {dialog === 'customer' && (
             <Form onSubmit={submitCustomer} submit="Cadastrar cliente">
               <Field name="name" label="Nome ou razão social" autoFocus />
-              <Field name="document" label="CPF ou CNPJ" />
-              <Field name="phone" label="Telefone" />
-              <Field name="email" label="E-mail" type="email" />
+              <Field name="document" label="CPF ou CNPJ (opcional)" required={false} />
+              <Field name="phone" label="Telefone (opcional)" required={false} />
+              <details className="optional-fields"><summary>Dados adicionais e tributação</summary>
+              <Field name="email" label="E-mail" type="email" required={false} />
               <Field
                 name="state"
                 label="UF de destino (opcional)"
@@ -4578,6 +4927,7 @@ export function App() {
                   <option value="EXEMPT">Contribuinte isento</option>
                 </select>
               </label>
+              </details>
             </Form>
           )}
           {dialog === 'settle-receivable' && selectedReceivable && (
@@ -4793,7 +5143,7 @@ export function App() {
               </p>
             </Form>
           )}
-          {dialog === 'tax-profile' && <FiscalProfileForm onSubmit={submitFiscalProfile} />}
+          {dialog === 'tax-profile' && <FiscalProfileForm onSubmit={submitFiscalProfile} companyTaxRegime={String(snapshot.company.taxRegime || '')} />}
           {dialog === 'scanner-test' && (
             <form className="modal-form scanner-test-form" onSubmit={submitScannerTest}>
               <div className="scanner-instructions">
@@ -4892,7 +5242,7 @@ export function App() {
           )}
           {dialog === 'return-sale' &&
             (() => {
-              const sale = snapshot.recentSales.find((item) => item.number === selectedSale);
+              const sale = historySale ?? snapshot.recentSales.find((item) => item.number === selectedSale);
               if (!sale) return null;
               return (
                 <Form onSubmit={submitSaleReturn} submit="Registrar devolução">
@@ -4911,7 +5261,7 @@ export function App() {
                           <span>
                             <strong>{item.name}</strong>
                             <small>
-                              Disponível para devolver: {item.returnableQuantity} {item.unit}
+                              Disponível para devolver: {item.returnableQuantity}
                             </small>
                           </span>
                           <input
@@ -6137,13 +6487,15 @@ function Form({
   onSubmit,
   submit,
   children,
+  formRef,
 }: {
   onSubmit: (e: FormEvent<HTMLFormElement>) => void;
   submit: string;
   children: React.ReactNode;
+  formRef?: React.Ref<HTMLFormElement>;
 }) {
   return (
-    <form className="modal-form" onSubmit={onSubmit}>
+    <form className="modal-form" ref={formRef} onSubmit={onSubmit}>
       {children}
       <button className="primary" type="submit">
         {submit}
@@ -6154,10 +6506,12 @@ function Form({
 
 function FiscalProfileForm({
   onSubmit,
+  companyTaxRegime,
 }: {
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  companyTaxRegime: string;
 }) {
-  const [regime, setRegime] = useState<'SIMPLES_NACIONAL' | 'NORMAL'>('SIMPLES_NACIONAL');
+  const regime = companyTaxRegime === '3' ? 'NORMAL' : 'SIMPLES_NACIONAL';
   const [reformEnabled, setReformEnabled] = useState(false);
   return (
     <Form onSubmit={onSubmit} submit="Criar perfil tributário">
@@ -6169,14 +6523,11 @@ function FiscalProfileForm({
         <Field name="name" label="Nome do perfil" placeholder="Ex.: Revenda tributada" autoFocus />
         <label>
           Regime tributário
-          <select
-            name="taxRegime"
-            value={regime}
-            onChange={(event) => setRegime(event.target.value as typeof regime)}
-          >
+          <select name="taxRegime" value={regime} disabled>
             <option value="SIMPLES_NACIONAL">Simples Nacional</option>
             <option value="NORMAL">Regime normal</option>
           </select>
+          <input type="hidden" name="taxRegime" value={regime} />
         </label>
         <Field
           name="description"
@@ -6292,18 +6643,39 @@ function ProductForm({
   product,
   initialBarcode,
   profiles,
+  products,
+  draft,
+  onCreateProfile,
   onSubmit,
 }: {
   product?: Product;
   initialBarcode?: string;
   profiles: FiscalProfile[];
+  products: Product[];
+  draft?: Record<string, string | boolean>;
+  onCreateProfile: (form: HTMLFormElement) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
 }) {
-  const [itemType, setItemType] = useState<ItemType>(product?.itemType ?? 'RESALE');
-  const [tracksInventory, setTracksInventory] = useState(product?.tracksInventory ?? true);
+  const [itemType, setItemType] = useState<ItemType>(String(draft?.itemType ?? product?.itemType ?? 'RESALE') as ItemType);
+  const [tracksInventory, setTracksInventory] = useState(Boolean(draft?.tracksInventory ?? product?.tracksInventory ?? true));
+  const [barcode, setBarcode] = useState(String(draft?.barcode ?? product?.barcode ?? initialBarcode ?? ''));
+  const formRef = useRef<HTMLFormElement>(null);
+  useEffect(() => {
+    if (!draft || !formRef.current) return;
+    for (const control of Array.from(formRef.current.elements)) {
+      if ((control instanceof HTMLInputElement || control instanceof HTMLSelectElement || control instanceof HTMLTextAreaElement) && control.name && draft[control.name] !== undefined) {
+        if (control instanceof HTMLInputElement && control.type === 'checkbox') control.checked = Boolean(draft[control.name]);
+        else control.value = String(draft[control.name]);
+      }
+    }
+    setBarcode(String(draft.barcode ?? ''));
+    setItemType(String(draft.itemType ?? 'RESALE') as ItemType);
+    setTracksInventory(Boolean(draft.tracksInventory));
+  }, []);
+  const barcodeOwner = barcode.trim() ? products.find((item) => item.id !== product?.id && item.barcode === barcode.trim()) : undefined;
   const controlsStock = itemType !== 'SERVICE' && tracksInventory;
   return (
-    <Form onSubmit={onSubmit} submit={product ? 'Salvar alterações' : 'Cadastrar produto'}>
+    <Form formRef={formRef} onSubmit={onSubmit} submit={product ? 'Salvar alterações' : 'Cadastrar produto'}>
       <div className="form-grid product-form-grid">
         <div className="product-form-heading wide">
           <b>01</b>
@@ -6316,10 +6688,12 @@ function ProductForm({
         <Field
           name="barcode"
           label="Código de barras"
-          defaultValue={product?.barcode ?? initialBarcode}
+          value={barcode}
+          onChange={(event) => setBarcode(event.target.value)}
+          required={false}
           minLength={3}
           maxLength={64}
-          hint="Obrigatório para localizar o produto pelo leitor no caixa."
+          hint={barcodeOwner ? `Já cadastrado para ${barcodeOwner.name}. Use outro código.` : 'Opcional. Clique aqui, leia com o scanner ou digite o código.'}
         />
         <Field name="name" label="Nome do produto" defaultValue={product?.name} wide />
         <Field
@@ -6443,6 +6817,7 @@ function ProductForm({
           <small className="field-help">
             O perfil define CFOP por destino e alíquotas para a simulação tributária.
           </small>
+          <button type="button" className="secondary small" onClick={() => formRef.current && onCreateProfile(formRef.current)}>Criar perfil tributário</button>
         </label>
         <Field
           name="ncm"
@@ -6622,7 +6997,14 @@ function AuthScreen({
         </div>
         <form onSubmit={onSubmit}>
           {setup && <Field name="name" label="Nome completo" autoFocus />}
-          {setup && <Field name="companyName" label="Nome da empresa" minLength={2} />}
+          {setup && <Field name="inviteCode" label="Convite de primeiro acesso" autoComplete="off" />}
+          {setup && <Field name="serverUrl" label="Endereço do servidor de licenças (se fornecido)" type="url" required={false} placeholder="https://licencas.exemplo.com/api/v1" />}
+          {!setup && <label>Área de acesso
+            <select name="accessProfile" defaultValue="CASHIER" required>
+              <option value="CASHIER">Caixa</option>
+              <option value="ADMIN">Gerência e administração</option>
+            </select>
+          </label>}
           <Field name="username" label="Usuário" autoFocus={!setup} minLength={3} />
           <Field name="password" label="Senha" type="password" minLength={8} />
           {!setup && (

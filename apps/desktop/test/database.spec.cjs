@@ -1,11 +1,227 @@
 const assert = require('node:assert/strict');
 const { mkdtempSync, rmSync } = require('node:fs');
-const { createHmac } = require('node:crypto');
+const { createHmac, randomUUID } = require('node:crypto');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { DatabaseSync } = require('node:sqlite');
 const { createPdvDatabase } = require('../database.cjs');
+
+test('operador de caixa pode consultar a licença da própria empresa ao entrar', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'pdv-cashier-license-'));
+  const database = createPdvDatabase(path.join(directory, 'pdv.sqlite'));
+  try {
+    const admin = database.bootstrapAdmin({ name: 'Admin', companyName: 'Empresa teste', username: 'admin', password: 'Teste@123' });
+    database.createUser({ name: 'Caixa', username: 'caixa', password: 'Caixa@123', role: 'CASHIER' }, admin);
+    const cashier = database.authenticate({ username: 'caixa', password: 'Caixa@123' });
+    assert.equal(cashier.role, 'CASHIER');
+    assert.equal(database.getLicenseIdentity(cashier).organizationCode, admin.organizationCode);
+  } finally {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('falha ao criar administrador não deixa empresa parcialmente cadastrada', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'pdv-bootstrap-atomic-'));
+  const database = createPdvDatabase(path.join(directory, 'pdv.sqlite'));
+  try {
+    assert.throws(() => database.bootstrapAdmin({ name: 'Admin', companyName: 'Empresa teste',
+      username: 'admin', password: 'curta' }), /8 caracteres/);
+    assert.equal(database.getAuthState().initialized, false);
+    const admin = database.bootstrapAdmin({ name: 'Admin', companyName: 'Empresa teste',
+      username: 'admin', password: 'Teste@123', organizationCode: 'EMP-ABCDEF12',
+      installationId: '12345678-1234-1234-1234-123456789012' });
+    assert.equal(admin.organizationCode, 'EMP-ABCDEF12');
+    assert.equal(admin.installationId, '12345678-1234-1234-1234-123456789012');
+  } finally {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('reenvio da mesma venda não duplica estoque, pagamento nem numeração', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'pdv-idempotency-'));
+  const database = createPdvDatabase(path.join(directory, 'pdv.sqlite'));
+  try {
+    const admin = database.bootstrapAdmin({ name: 'Admin', companyName: 'Empresa teste', username: 'admin', password: 'Teste@123' });
+    const product = database.createProduct({ sku: 'IDEM-1', barcode: '789000000777', name: 'Produto teste', unit: 'UN', price: '10', stock: '2', itemType: 'RESALE', tracksInventory: 'on', ncm: '19053100', cfop: '5102', taxCode: '102' }, admin).products[0];
+    database.openCash({ operatorName: admin.name, openingAmount: '0' });
+    const request = { operationId: randomUUID(), items: [{ productId: product.id, quantity: '1', discount: '0' }], saleDiscount: '0', payments: [{ method: 'CASH', amount: '10' }] };
+    const first = database.finalizeSale(request);
+    const second = database.finalizeSale(request);
+    assert.equal(first.receipt.number, second.receipt.number);
+    assert.equal(second.snapshot.recentSales.length, 1);
+    assert.equal(second.snapshot.products[0].stock, '1');
+    const pending = database.listPendingSyncEvents();
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].operationId, request.operationId);
+    assert.equal(JSON.parse(pending[0].payloadJson).saleNumber, first.receipt.number);
+    assert.equal(database.acknowledgeSyncEvent(pending[0].id, 'server-receipt-1'), true);
+    assert.equal(database.listPendingSyncEvents().length, 0);
+    assert.throws(() => database.finalizeSale({ ...request, saleDiscount: '1' }), /dados diferentes/);
+  } finally {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('promoções locais e cashback conciliam venda, resgate, devolução e cancelamento', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'pdv-commercial-'));
+  const filename = path.join(directory, 'pdv.sqlite');
+  const database = createPdvDatabase(filename);
+  try {
+    const admin = database.bootstrapAdmin({ name: 'Admin', companyName: 'Empresa teste', username: 'admin', password: 'Teste@123' });
+    let snapshot = database.createProduct({ sku: 'PROMO-1', barcode: '789000000091', name: 'Produto promoção', unit: 'UN', price: '100', stock: '5', category: 'Ofertas', itemType: 'RESALE', tracksInventory: 'on', ncm: '19053100', cfop: '5102', taxCode: '102' }, admin);
+    const product = snapshot.products.find((item) => item.sku === 'PROMO-1');
+    snapshot = database.createCustomer({ name: 'Cliente promoção', document: '12345678901' });
+    const customer = snapshot.customers.find((item) => item.name === 'Cliente promoção');
+    const today = new Date().toISOString().slice(0, 10);
+    assert.throws(() => database.savePromotion({ name: 'Inválida', scope: 'PRODUCT', target: product.id, rate: '101', startsOn: today, endsOn: today }, admin), /entre/);
+    snapshot = database.savePromotion({ name: 'Dez por cento', scope: 'PRODUCT', target: product.id, rate: '10', startsOn: today, endsOn: today }, admin);
+    assert.equal(snapshot.promotions[0].rate, '10.00');
+    assert.deepEqual(database.quoteSale({ items: [{ productId: product.id, quantity: '1', discount: '0' }], customerId: customer.id, saleDiscount: '0', redeemCashback: '0' }),
+      { total: '90.00', promotionDiscount: '10.00', cashbackBalance: '0.00' });
+    database.openCash({ operatorName: admin.name, openingAmount: '0' });
+    const sell = (amount, redeemCashback = '0') => database.finalizeSale({
+      items: [{ productId: product.id, quantity: '1', discount: '0' }],
+      customerId: customer.id, saleDiscount: '0', redeemCashback,
+      payments: [{ method: 'CASH', amount }],
+    });
+    let result = sell('90');
+    assert.equal(result.receipt.total, '90.00');
+    assert.equal(result.snapshot.customers.find((item) => item.id === customer.id).cashbackBalance, '4.50');
+    snapshot = database.savePromotion({ name: 'Vinte por cento', scope: 'CATEGORY', target: 'Ofertas', rate: '20', startsOn: today, endsOn: today }, admin);
+    assert.equal(snapshot.promotions.length, 2);
+    assert.deepEqual(database.quoteSale({ items: [{ productId: product.id, quantity: '1', discount: '0' }], customerId: customer.id, saleDiscount: '0', redeemCashback: '4.50' }),
+      { total: '75.50', promotionDiscount: '20.00', cashbackBalance: '4.50' });
+    assert.throws(() => sell('75.50', '5'), /Resgate de cashback excede/);
+    result = sell('75.50', '4.50');
+    assert.equal(result.receipt.total, '75.50');
+    assert.equal(result.snapshot.customers.find((item) => item.id === customer.id).cashbackBalance, '3.78');
+    const sql = new DatabaseSync(filename);
+    try {
+      const applied = sql.prepare(`SELECT sp.discount_cents FROM sale_promotions sp JOIN sale_items si ON si.id = sp.sale_item_id JOIN sales s ON s.id = si.sale_id WHERE s.sale_number = 2`).get();
+      assert.equal(applied.discount_cents, 2000);
+    } finally { sql.close(); }
+    const firstItem = result.snapshot.recentSales.find((sale) => sale.number === 1).items[0];
+    snapshot = database.registerSaleReturn({ saleNumber: 1, operatorName: admin.name, refundMethod: 'CASH', reason: 'Devolução completa', items: [{ saleItemId: firstItem.id, quantity: '1' }] }).snapshot;
+    assert.equal(snapshot.customers.find((item) => item.id === customer.id).cashbackBalance, '-0.72');
+    snapshot = database.cancelSale({ saleNumber: 2, reason: 'Cancelamento solicitado' });
+    assert.equal(snapshot.customers.find((item) => item.id === customer.id).cashbackBalance, '0.00');
+    const categoryPromotion = snapshot.promotions.find((item) => item.name === 'Vinte por cento');
+    snapshot = database.savePromotion({ ...categoryPromotion, rate: '20', active: false }, admin);
+    assert.equal(snapshot.promotions.find((item) => item.id === categoryPromotion.id).active, false);
+    assert.equal(database.quoteSale({ items: [{ productId: product.id, quantity: '1', discount: '0' }], saleDiscount: '0', redeemCashback: '0' }).total, '90.00');
+  } finally {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('promoção e fidelidade persistem e devolução parcial ajusta cashback proporcionalmente', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'pdv-commercial-persist-'));
+  const filename = path.join(directory, 'pdv.sqlite');
+  let database = createPdvDatabase(filename);
+  try {
+    const admin = database.bootstrapAdmin({ name: 'Admin', companyName: 'Empresa teste', username: 'admin', password: 'Teste@123' });
+    let snapshot = database.createProduct({ sku: 'PROMO-2', barcode: '789000000092', name: 'Produto parcial', unit: 'UN', price: '100', stock: '4', category: 'Ofertas', itemType: 'RESALE', tracksInventory: 'on', ncm: '19053100', cfop: '5102', taxCode: '102' }, admin);
+    const product = snapshot.products.find((item) => item.sku === 'PROMO-2');
+    snapshot = database.createCustomer({ name: 'Cliente parcial', document: '10987654321' });
+    const customer = snapshot.customers.find((item) => item.name === 'Cliente parcial');
+    const today = new Date().toISOString().slice(0, 10);
+    database.savePromotion({ name: 'Desconto de dez', scope: 'CATEGORY', target: 'Ofertas', rate: '10', startsOn: today, endsOn: today }, admin);
+    database.saveLoyaltySettings({ earnRate: '10' }, admin);
+    database.openCash({ operatorName: admin.name, openingAmount: '0' });
+    let sale = database.finalizeSale({ items: [{ productId: product.id, quantity: '2', discount: '0' }], customerId: customer.id, saleDiscount: '0', payments: [{ method: 'CASH', amount: '180' }] });
+    assert.equal(sale.snapshot.customers.find((item) => item.id === customer.id).cashbackBalance, '18.00');
+    const itemId = sale.snapshot.recentSales[0].items[0].id;
+    snapshot = database.registerSaleReturn({ saleNumber: sale.receipt.number, operatorName: admin.name, refundMethod: 'CASH', reason: 'Devolução parcial', items: [{ saleItemId: itemId, quantity: '1' }] }).snapshot;
+    assert.equal(snapshot.customers.find((item) => item.id === customer.id).cashbackBalance, '9.00');
+    database.close();
+    database = createPdvDatabase(filename);
+    const user = database.authenticate({ username: 'admin', password: 'Teste@123' });
+    assert.equal(user.role, 'ADMIN');
+    snapshot = database.getSnapshot();
+    assert.equal(snapshot.promotions.length, 1);
+    assert.equal(snapshot.loyaltyEarnRate, '10.00');
+    assert.equal(snapshot.customers.find((item) => item.id === customer.id).cashbackBalance, '9.00');
+    assert.equal(database.quoteSale({ items: [{ productId: product.id, quantity: '1', discount: '0' }], customerId: customer.id, saleDiscount: '0', redeemCashback: '9' }).total, '81.00');
+  } finally {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('contagem em lote reverte todos os ajustes se uma gravação falhar', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'pdv-count-atomic-'));
+  const filename = path.join(directory, 'pdv.sqlite');
+  const database = createPdvDatabase(filename);
+  const sql = new DatabaseSync(filename);
+  try {
+    const admin = database.bootstrapAdmin({ name: 'Admin', companyName: 'Empresa teste', username: 'admin', password: 'Teste@123' });
+    const products = ['COUNT-A', 'COUNT-B'].map((sku) => {
+      const snapshot = database.createProduct({ sku, barcode: sku === 'COUNT-A' ? '789000000071' : '789000000072', name: sku, unit: 'UN', price: '10', stock: '5', itemType: 'RESALE', tracksInventory: 'on', ncm: '19053100', cfop: '5102', taxCode: '102' }, admin);
+      return snapshot.products.find((item) => item.sku === sku);
+    });
+    const entries = products.map((product) => ({ productId: product.id, expected: '5', counted: '7' }));
+    sql.exec(`CREATE TRIGGER reject_second_count BEFORE UPDATE OF stock_units ON products
+      WHEN NEW.id = '${products[1].id}' BEGIN SELECT RAISE(ABORT, 'falha simulada'); END`);
+    assert.throws(() => database.applyInventoryCountBatch({ entries }, admin), /falha simulada/);
+    assert.deepEqual(products.map((product) => database.getSnapshot().products.find((item) => item.id === product.id).stock), ['5', '5']);
+    assert.equal(database.getSnapshot().inventoryMovements.filter((item) => products.some((product) => product.id === item.productId) && item.reason?.includes('Contagem de inventário')).length, 0);
+    sql.exec('DROP TRIGGER reject_second_count');
+    const snapshot = database.applyInventoryCountBatch({ entries }, admin);
+    assert.deepEqual(products.map((product) => snapshot.products.find((item) => item.id === product.id).stock), ['7', '7']);
+    assert.equal(snapshot.inventoryMovements.filter((item) => products.some((product) => product.id === item.productId) && item.reason?.includes('Contagem de inventário')).length, 2);
+    assert.throws(() => database.applyInventoryCountBatch({ entries }, admin), /mudou/);
+  } finally {
+    sql.close();
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('histórico do cliente inclui mais de vinte vendas e seus saldos devolvíveis', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'pdv-customer-history-'));
+  const filename = path.join(directory, 'pdv.sqlite');
+  const database = createPdvDatabase(filename);
+  try {
+    const admin = database.bootstrapAdmin({ name: 'Admin', companyName: 'Empresa teste', username: 'admin', password: 'Teste@123' });
+    let snapshot = database.createProduct({ sku: 'HIST-1', barcode: '789000000073', name: 'Produto histórico', unit: 'UN', price: '10', stock: '30', itemType: 'RESALE', tracksInventory: 'on', ncm: '19053100', cfop: '5102', taxCode: '102' }, admin);
+    const product = snapshot.products.find((item) => item.sku === 'HIST-1');
+    snapshot = database.createCustomer({ name: 'Cliente histórico', document: '12345678901' });
+    const customer = snapshot.customers.find((item) => item.name === 'Cliente histórico');
+    database.openCash({ operatorName: admin.name, openingAmount: '0' });
+    const sql = new DatabaseSync(filename);
+    try {
+      const organizationId = sql.prepare('SELECT organization_id FROM customers WHERE id = ?').get(customer.id).organization_id;
+      const cashId = sql.prepare("SELECT id FROM cash_sessions WHERE organization_id = ? AND status = 'OPEN'").get(organizationId).id;
+      const insertSale = sql.prepare(`INSERT INTO sales (id, organization_id, sale_number, cash_session_id, customer_id, customer_name, customer_document, subtotal_cents, discount_cents, total_cents, paid_cents, change_cents, status, created_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1000, 0, 1000, 1000, 0, 'COMPLETED', ?, ?)`);
+      const insertItem = sql.prepare(`INSERT INTO sale_items (id, organization_id, sale_id, product_id, sku, product_name, unit, quantity_units, unit_price_cents, gross_cents, discount_cents, total_cents) VALUES (?, ?, ?, ?, ?, ?, 'UN', 10000, 1000, 1000, 0, 1000)`);
+      for (let index = 1; index <= 22; index++) {
+        const saleId = randomUUID();
+        const timestamp = new Date(Date.UTC(2026, 0, index)).toISOString();
+        insertSale.run(saleId, organizationId, index, cashId, customer.id, customer.name, customer.document, timestamp, timestamp);
+        insertItem.run(randomUUID(), organizationId, saleId, product.id, product.sku, product.name);
+      }
+    } finally { sql.close(); }
+    assert.equal(database.getSnapshot().recentSales.length, 20);
+    let history = database.getCustomerHistory({ customerId: customer.id });
+    assert.equal(history.length, 22);
+    assert.equal(history.at(-1).number, 1);
+    assert.equal(history.at(-1).items[0].returnableQuantity, '1');
+    const firstItemId = history.at(-1).items[0].id;
+    database.registerSaleReturn({ saleNumber: 1, operatorName: admin.name, refundMethod: 'CASH', reason: 'Produto devolvido', items: [{ saleItemId: firstItemId, quantity: '1' }] });
+    history = database.getCustomerHistory({ customerId: customer.id });
+    assert.equal(history.at(-1).returnedTotal, '10.00');
+    assert.equal(history.at(-1).items[0].returnableQuantity, '0');
+    assert.throws(() => database.getCustomerHistory({ customerId: 'inexistente' }), /Cliente não encontrado/);
+  } finally {
+    database.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 function currentTotp(secret) {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';

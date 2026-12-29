@@ -17,6 +17,9 @@ const environmentSchema = z.object({
 export type Environment = z.infer<typeof environmentSchema>;
 
 export function validateEnvironment(input: Record<string, unknown>): Environment {
+  if (input.NODE_ENV === 'production' &&
+      (!input.LICENSE_ADMIN_TOKEN || input.LICENSE_ADMIN_TOKEN === 'development-admin-token-change-me'))
+    throw new Error('Configuracao de ambiente invalida: defina LICENSE_ADMIN_TOKEN exclusivo em produção.');
   const result = environmentSchema.safeParse(input);
 
   if (!result.success) {

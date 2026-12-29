@@ -314,6 +314,37 @@ function createPdvDatabase(filename, options = {}) {
       id TEXT PRIMARY KEY, name TEXT NOT NULL, document TEXT UNIQUE, phone TEXT,
       email TEXT, created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS promotions (
+      id TEXT PRIMARY KEY,
+      organization_id TEXT NOT NULL REFERENCES organizations(id),
+      name TEXT NOT NULL,
+      scope TEXT NOT NULL CHECK(scope IN ('PRODUCT','CATEGORY')),
+      target TEXT NOT NULL,
+      rate_basis INTEGER NOT NULL CHECK(rate_basis BETWEEN 1 AND 10000),
+      starts_on TEXT NOT NULL,
+      ends_on TEXT NOT NULL,
+      active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS loyalty_settings (
+      organization_id TEXT PRIMARY KEY REFERENCES organizations(id),
+      earn_basis INTEGER NOT NULL DEFAULT 500 CHECK(earn_basis BETWEEN 0 AND 10000)
+    );
+    CREATE TABLE IF NOT EXISTS loyalty_ledger (
+      id TEXT PRIMARY KEY,
+      organization_id TEXT NOT NULL REFERENCES organizations(id),
+      customer_id TEXT NOT NULL REFERENCES customers(id),
+      sale_id TEXT REFERENCES sales(id),
+      return_id TEXT,
+      amount_cents INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sale_promotions (
+      sale_item_id TEXT PRIMARY KEY REFERENCES sale_items(id),
+      promotion_id TEXT NOT NULL REFERENCES promotions(id),
+      discount_cents INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS suppliers (
       id TEXT PRIMARY KEY,
       organization_id TEXT NOT NULL REFERENCES organizations(id),
@@ -607,6 +638,8 @@ function createPdvDatabase(filename, options = {}) {
   ensureColumn('users', 'failed_login_attempts', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('users', 'locked_until', 'TEXT');
   ensureColumn('sales', 'customer_id', 'TEXT REFERENCES customers(id)');
+  ensureColumn('sales', 'operation_id', 'TEXT');
+  ensureColumn('sales', 'operation_hash', 'TEXT');
   ensureColumn('sales', 'customer_name', 'TEXT');
   ensureColumn('sales', 'customer_document', 'TEXT');
   ensureColumn('sales', 'cancelled_at', 'TEXT');
@@ -680,6 +713,20 @@ function createPdvDatabase(filename, options = {}) {
     'tef_transactions',
   ])
     ensureColumn(table, 'organization_id', 'TEXT REFERENCES organizations(id)');
+  database.exec(`CREATE UNIQUE INDEX IF NOT EXISTS sales_organization_operation_idx
+    ON sales(organization_id, operation_id) WHERE operation_id IS NOT NULL`);
+  database.exec(`CREATE TABLE IF NOT EXISTS sync_outbox (
+    id TEXT PRIMARY KEY,
+    organization_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    acknowledged_at TEXT,
+    remote_receipt TEXT,
+    UNIQUE(organization_id, operation_id, event_type)
+  );
+  CREATE INDEX IF NOT EXISTS sync_outbox_pending_idx ON sync_outbox(acknowledged_at, created_at);`);
   for (const [column, definition] of [
     ['ncm', 'TEXT'],
     ['cest', 'TEXT'],
@@ -1128,6 +1175,24 @@ function createPdvDatabase(filename, options = {}) {
       });
   }
 
+  function loyaltyBalance(customerId) {
+    return database.prepare(`SELECT COALESCE(SUM(amount_cents),0) AS cents FROM loyalty_ledger
+      WHERE organization_id = ? AND customer_id = ?`).get(activeOrganizationId, customerId).cents;
+  }
+
+  function activePromotions() {
+    const today = nowIso().slice(0, 10);
+    return database.prepare(`SELECT * FROM promotions WHERE organization_id = ? AND active = 1
+      AND starts_on <= ? AND ends_on >= ? ORDER BY rate_basis DESC, created_at, id`)
+      .all(activeOrganizationId, today, today);
+  }
+
+  function promotionFor(product, promotions) {
+    return promotions.find((promo) =>
+      promo.scope === 'PRODUCT' ? promo.target === product.id : promo.target === product.category,
+    );
+  }
+
   function getSnapshot() {
     const listSaleItems = database.prepare('SELECT * FROM sale_items WHERE sale_id = ?');
     const returnedBySaleItem = database.prepare(`SELECT
@@ -1266,6 +1331,7 @@ function createPdvDatabase(filename, options = {}) {
         state: row.state ?? '',
         taxpayerIndicator: row.taxpayer_indicator ?? 'NON_TAXPAYER',
         anonymizedAt: row.anonymized_at ?? '',
+        cashbackBalance: formatMoney(loyaltyBalance(row.id)),
       }));
     const session = getOpenCash.get();
     const cashClosings = database
@@ -1762,6 +1828,19 @@ function createPdvDatabase(filename, options = {}) {
       }));
     return {
       cashSession: mapCash(session),
+      promotions: database.prepare(`SELECT * FROM promotions WHERE organization_id = ? ORDER BY created_at DESC`)
+        .all(activeOrganizationId).map((promo) => ({
+          id: promo.id, name: promo.name, scope: promo.scope, target: promo.target,
+          rate: formatRate(promo.rate_basis), startsOn: promo.starts_on, endsOn: promo.ends_on,
+          active: Boolean(promo.active),
+        })),
+      loyaltyEarnRate: formatRate(database.prepare(`SELECT earn_basis FROM loyalty_settings WHERE organization_id = ?`)
+        .get(activeOrganizationId)?.earn_basis ?? 500),
+      pendingOperations: {
+        suspendedSales: suspendedSales.length,
+        fiscalConfiguration: fiscalAudit.summary.documentsPending,
+        fiscalReady: fiscalAudit.summary.documentsReady,
+      },
       cashSummary: cashSummary(session),
       cashClosings,
       products,
@@ -2012,7 +2091,7 @@ function createPdvDatabase(filename, options = {}) {
       FROM sale_items si JOIN sales s ON s.id = si.sale_id
       WHERE s.organization_id = ? AND s.status = 'COMPLETED'
         AND s.completed_at BETWEEN ? AND ?
-      GROUP BY si.product_id, si.product_name, si.sku ORDER BY total DESC LIMIT 20`,
+      GROUP BY si.product_id, si.product_name, si.sku ORDER BY total DESC`,
       )
       .all(activeOrganizationId, ...bounds)
       .map((row) => ({
@@ -2046,6 +2125,24 @@ function createPdvDatabase(filename, options = {}) {
         stock: formatQuantity(row.stock_units),
         minimumStock: formatQuantity(row.min_stock_units),
       }));
+    const margin = database.prepare(`SELECT COALESCE(SUM(si.total_cents - si.quantity_units * p.cost_cents / ?), 0) AS amount
+      FROM sale_items si JOIN sales s ON s.id = si.sale_id
+      JOIN products p ON p.id = si.product_id
+      WHERE s.organization_id = ? AND s.status = 'COMPLETED' AND s.completed_at BETWEEN ? AND ?`).get(QUANTITY_SCALE, activeOrganizationId, ...bounds);
+    const dormantProducts = database.prepare(`SELECT p.name, p.sku, p.stock_units, p.unit FROM products p
+      WHERE p.organization_id = ? AND p.active = 1 AND p.tracks_inventory = 1 AND p.stock_units > 0
+      AND NOT EXISTS (SELECT 1 FROM sale_items si JOIN sales s ON s.id = si.sale_id
+        WHERE si.product_id = p.id AND s.organization_id = p.organization_id
+        AND s.status = 'COMPLETED' AND s.completed_at BETWEEN ? AND ?)
+      ORDER BY p.name COLLATE NOCASE LIMIT 20`).all(activeOrganizationId, ...bounds)
+      .map((row) => ({ name: row.name, sku: row.sku, stock: formatQuantity(row.stock_units), unit: row.unit }));
+    const totalProductRevenue = products.reduce((sum, row) => sum + Math.round(Number(String(row.total).replace(',', '.')) * 100), 0);
+    let cumulativeRevenue = 0;
+    const abc = products.map((row) => {
+      const className = totalProductRevenue ? (cumulativeRevenue * 100 < totalProductRevenue * 80 ? 'A' : cumulativeRevenue * 100 < totalProductRevenue * 95 ? 'B' : 'C') : 'C';
+      cumulativeRevenue += Math.round(Number(String(row.total).replace(',', '.')) * 100);
+      return { ...row, class: className };
+    });
     return {
       period: { from, to },
       summary: {
@@ -2053,6 +2150,7 @@ function createPdvDatabase(filename, options = {}) {
         gross: formatMoney(summary.gross_total),
         discounts: formatMoney(summary.discount_total),
         averageTicket: formatMoney(Math.round(summary.average_ticket)),
+        estimatedMargin: formatMoney(Math.round(margin.amount)),
         cancelledSales: cancelled.count,
         cancelledTotal: formatMoney(cancelled.total),
       },
@@ -2060,6 +2158,8 @@ function createPdvDatabase(filename, options = {}) {
       products,
       daily,
       lowStock,
+      dormantProducts,
+      abc,
     };
   }
 
@@ -2305,38 +2405,47 @@ function createPdvDatabase(filename, options = {}) {
     if (getAuthState().initialized) throw new Error('O administrador inicial já foi criado.');
     const companyName = String(input.companyName ?? '').trim();
     if (companyName.length < 2) throw new Error('Informe o nome da empresa.');
+    if (input.organizationCode && !/^EMP-[A-F0-9]{8}$/.test(input.organizationCode))
+      throw new Error('Código da empresa inválido.');
     const organizationId = randomUUID();
-    const installationId = randomUUID();
+    const installationId = input.installationId || randomUUID();
     const trialExpiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
-    database
-      .prepare(
-        `INSERT INTO organizations
+    withTransaction(database, () => {
+      database
+        .prepare(
+          `INSERT INTO organizations
         (id, code, name, installation_id, license_status, license_expires_at, created_at)
         VALUES (?, ?, ?, ?, 'TRIAL', ?, ?)`,
-      )
-      .run(
-        organizationId,
-        organizationCode(),
-        companyName,
-        installationId,
-        trialExpiresAt,
-        nowIso(),
-      );
-    const adminId = createUserRecord({ ...input, role: 'ADMIN' }, organizationId);
-    database
-      .prepare('UPDATE organizations SET owner_admin_id = ? WHERE id = ?')
-      .run(adminId, organizationId);
-    database
-      .prepare(
-        `UPDATE company_settings SET organization_id = ?, legal_name = ?, trade_name = ?,
+        )
+        .run(
+          organizationId,
+          input.organizationCode || organizationCode(),
+          companyName,
+          installationId,
+          trialExpiresAt,
+          nowIso(),
+        );
+      const adminId = createUserRecord({ ...input, role: 'ADMIN' }, organizationId);
+      database
+        .prepare('UPDATE organizations SET owner_admin_id = ? WHERE id = ?')
+        .run(adminId, organizationId);
+      database
+        .prepare(
+          `UPDATE company_settings SET organization_id = ?, legal_name = ?, trade_name = ?,
         updated_at = ? WHERE id = 1`,
-      )
-      .run(organizationId, companyName, companyName, nowIso());
+        )
+        .run(organizationId, companyName, companyName, nowIso());
+    });
     return authenticate(input);
   }
 
   function getLicenseIdentity(actor) {
-    const organization = organizationForActor(actor);
+    if (!actor || actor.organizationId !== activeOrganizationId)
+      throw new Error('Empresa do usuário não identificada.');
+    const organization = database
+      .prepare('SELECT * FROM organizations WHERE id = ?')
+      .get(actor.organizationId);
+    if (!organization) throw new Error('Empresa do usuário não encontrada.');
     return {
       organizationId: organization.id,
       organizationCode: organization.code,
@@ -2574,6 +2683,79 @@ function createPdvDatabase(filename, options = {}) {
       cnpj,
     });
     return getSnapshot();
+  }
+
+  function savePromotion(input, actor) {
+    organizationForActor(actor);
+    const name = String(input.name ?? '').trim();
+    const scope = String(input.scope ?? '').toUpperCase();
+    const target = String(input.target ?? '').trim();
+    const startsOn = String(input.startsOn ?? '');
+    const endsOn = String(input.endsOn ?? '');
+    const rateBasis = rateToBasis(input.rate, 'Desconto da promoção');
+    if (name.length < 3 || name.length > 80) throw new Error('Nome da promoção inválido.');
+    if (!['PRODUCT', 'CATEGORY'].includes(scope)) throw new Error('Tipo da promoção inválido.');
+    if (!rateBasis || rateBasis >= 10_000) throw new Error('Desconto da promoção deve estar entre 0,01% e 99,99%.');
+    const validDay = (value) => /^\d{4}-\d{2}-\d{2}$/.test(value) &&
+      Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value;
+    if (!validDay(startsOn) || !validDay(endsOn) || startsOn > endsOn)
+      throw new Error('Período da promoção inválido.');
+    if (scope === 'PRODUCT') {
+      if (!database.prepare('SELECT id FROM products WHERE id = ? AND organization_id = ?').get(target, activeOrganizationId))
+        throw new Error('Produto da promoção não encontrado.');
+    } else if (!target || target.length > 80 || !database.prepare(`SELECT id FROM products WHERE category = ? AND organization_id = ? LIMIT 1`)
+      .get(target, activeOrganizationId)) throw new Error('Categoria da promoção não encontrada.');
+    const id = String(input.id ?? '').trim() || randomUUID();
+    const existing = database.prepare('SELECT id FROM promotions WHERE id = ? AND organization_id = ?').get(id, activeOrganizationId);
+    if (input.id && !existing) throw new Error('Promoção não encontrada.');
+    if (existing) database.prepare(`UPDATE promotions SET name=?, scope=?, target=?, rate_basis=?, starts_on=?, ends_on=?, active=? WHERE id=? AND organization_id=?`)
+      .run(name, scope, target, rateBasis, startsOn, endsOn, input.active === false ? 0 : 1, id, activeOrganizationId);
+    else database.prepare(`INSERT INTO promotions (id,organization_id,name,scope,target,rate_basis,starts_on,ends_on,active,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`)
+      .run(id, activeOrganizationId, name, scope, target, rateBasis, startsOn, endsOn, input.active === false ? 0 : 1, nowIso());
+    recordAudit(actor, 'PROMOTION_SAVED', 'PROMOTION', id, { name, rate: formatRate(rateBasis) });
+    return getSnapshot();
+  }
+
+  function saveLoyaltySettings(input, actor) {
+    organizationForActor(actor);
+    const basis = rateToBasis(input.earnRate, 'Taxa de cashback');
+    database.prepare(`INSERT INTO loyalty_settings (organization_id,earn_basis) VALUES (?,?)
+      ON CONFLICT(organization_id) DO UPDATE SET earn_basis=excluded.earn_basis`).run(activeOrganizationId, basis);
+    recordAudit(actor, 'LOYALTY_SETTINGS_SAVED', 'LOYALTY', activeOrganizationId, { rate: formatRate(basis) });
+    return getSnapshot();
+  }
+
+  function quoteSale(input) {
+    if (!Array.isArray(input.items) || !input.items.length) throw new Error('Adicione ao menos um item.');
+    const promotions = activePromotions();
+    let itemsTotal = 0;
+    let promotionTotal = 0;
+    for (const item of input.items) {
+      const product = database.prepare(`SELECT * FROM products WHERE id = ? AND organization_id = ? AND active = 1`)
+        .get(item.productId, activeOrganizationId);
+      if (!product) throw new Error('Um produto da venda não está mais disponível.');
+      const quantity = quantityToUnits(item.quantity);
+      if (product.tracks_inventory && product.stock_units < quantity)
+        throw new Error(`Estoque insuficiente para ${product.name}.`);
+      const gross = Math.round(product.price_cents * quantity / QUANTITY_SCALE);
+      const manual = moneyToCents(item.discount ?? '0', 'Desconto do item');
+      const promotion = promotionFor(product, promotions);
+      const automatic = promotion ? Math.round(gross * promotion.rate_basis / 10_000) : 0;
+      if (manual + automatic > gross) throw new Error(`Os descontos superam o valor de ${product.name}.`);
+      itemsTotal += gross - manual - automatic;
+      promotionTotal += automatic;
+    }
+    const saleDiscount = moneyToCents(input.saleDiscount ?? '0', 'Desconto da venda');
+    const redeem = moneyToCents(input.redeemCashback ?? '0', 'Resgate de cashback');
+    const customer = input.customerId ? database.prepare(`SELECT id FROM customers WHERE id = ? AND organization_id = ?`)
+      .get(input.customerId, activeOrganizationId) : null;
+    if (input.customerId && !customer) throw new Error('Cliente não encontrado.');
+    if (redeem && !customer) throw new Error('Selecione um cliente para resgatar cashback.');
+    if (saleDiscount + redeem > itemsTotal || (customer && redeem > Math.max(0, loyaltyBalance(customer.id))))
+      throw new Error('Descontos ou cashback excedem o valor disponível.');
+    return { total: formatMoney(itemsTotal - saleDiscount - redeem),
+      promotionDiscount: formatMoney(promotionTotal),
+      cashbackBalance: formatMoney(customer ? loyaltyBalance(customer.id) : 0) };
   }
 
   function openCash(input) {
@@ -2887,6 +3069,9 @@ function createPdvDatabase(filename, options = {}) {
     if (name.length < 2) throw new Error('Informe um nome para o perfil tributário.');
     if (!new Set(['SIMPLES_NACIONAL', 'NORMAL']).has(taxRegime))
       throw new Error('Regime tributário inválido.');
+    const companyRegime = String(database.prepare('SELECT tax_regime FROM company_settings WHERE id = 1').get()?.tax_regime ?? '');
+    if (companyRegime && taxRegime !== (companyRegime === '3' ? 'NORMAL' : 'SIMPLES_NACIONAL'))
+      throw new Error('O regime do perfil deve corresponder ao regime tributário da empresa.');
     if (!/^[0-8]$/.test(merchandiseOrigin))
       throw new Error('Origem da mercadoria deve ser um código entre 0 e 8.');
     if (cest && cest.length !== 7) throw new Error('CEST padrão deve possuir 7 dígitos.');
@@ -3211,6 +3396,56 @@ function createPdvDatabase(filename, options = {}) {
       reason: String(input.reason ?? '').trim(),
     });
     return getSnapshot();
+  }
+
+  function applyInventoryCountBatch(input, actor) {
+    const entries = input?.entries;
+    if (!Array.isArray(entries) || !entries.length || entries.length > 1000)
+      throw new Error('Informe de 1 a 1000 produtos na contagem.');
+    const seen = new Set();
+    const getProduct = database.prepare('SELECT * FROM products WHERE id = ? AND organization_id = ? AND active = 1');
+    const changes = entries.map((entry) => {
+      if (seen.has(entry.productId)) throw new Error('Produto duplicado na contagem.');
+      seen.add(entry.productId);
+      const product = getProduct.get(entry.productId, activeOrganizationId);
+      if (!product || !product.tracks_inventory) throw new Error('Produto inválido para contagem.');
+      const counted = nonNegativeQuantityToUnits(entry.counted, 'Quantidade contada');
+      const expected = nonNegativeQuantityToUnits(entry.expected, 'Saldo esperado');
+      if (product.stock_units !== expected) throw new Error(`Saldo de ${product.name} mudou. Refaça a contagem.`);
+      return { product, counted, delta: counted - expected };
+    });
+    const batchId = randomUUID();
+    withTransaction(database, () => {
+      const update = database.prepare('UPDATE products SET stock_units = ?, updated_at = ? WHERE id = ?');
+      const movement = database.prepare(`INSERT INTO inventory_movements
+        (id, organization_id, product_id, type, quantity_units, balance_after_units, reason, created_at)
+        VALUES (?, ?, ?, 'ADJUSTMENT', ?, ?, ?, ?)`);
+      for (const { product, counted, delta } of changes) {
+        if (!delta) continue;
+        update.run(counted, nowIso(), product.id);
+        movement.run(randomUUID(), activeOrganizationId, product.id, delta, counted, `Contagem de inventário ${batchId}`, nowIso());
+      }
+    });
+    recordAudit(actor, 'INVENTORY_COUNT_APPLIED', 'INVENTORY', batchId, { products: changes.length, discrepancies: changes.filter((change) => change.delta).length });
+    return getSnapshot();
+  }
+
+  function getCustomerHistory(input) {
+    const customer = database.prepare('SELECT id FROM customers WHERE id = ? AND organization_id = ?').get(input?.customerId, activeOrganizationId);
+    if (!customer) throw new Error('Cliente não encontrado.');
+    return database.prepare(`SELECT s.id, s.sale_number, s.completed_at, s.total_cents, s.status,
+      COALESCE((SELECT SUM(total_cents) FROM sale_returns WHERE sale_id = s.id), 0) AS returned_cents
+      FROM sales s WHERE s.organization_id = ? AND s.customer_id = ?
+      ORDER BY s.completed_at DESC, s.sale_number DESC`).all(activeOrganizationId, customer.id).map((sale) => ({
+        number: sale.sale_number, completedAt: sale.completed_at, total: formatMoney(sale.total_cents),
+        status: sale.status, returnedTotal: formatMoney(sale.returned_cents),
+        items: database.prepare(`SELECT si.id, si.product_name, si.quantity_units,
+          COALESCE((SELECT SUM(quantity_units) FROM sale_return_items WHERE sale_item_id = si.id), 0) AS returned_units
+          FROM sale_items si WHERE si.sale_id = ?`).all(sale.id).map((item) => ({
+            id: item.id, name: item.product_name,
+            returnableQuantity: formatQuantity(item.quantity_units - item.returned_units),
+          })),
+      }));
   }
 
   function createCustomer(input) {
@@ -3872,6 +4107,29 @@ function createPdvDatabase(filename, options = {}) {
             );
         }
       }
+      if (sale.customer_id) {
+        const ledger = database.prepare(`SELECT kind, COALESCE(SUM(amount_cents),0) AS cents
+          FROM loyalty_ledger WHERE sale_id = ? GROUP BY kind`).all(sale.id);
+        const earned = ledger.find((row) => row.kind === 'EARN')?.cents ?? 0;
+        const redeemed = -(ledger.find((row) => row.kind === 'REDEEM')?.cents ?? 0);
+        const previouslyRefunded = database.prepare(`SELECT COALESCE(SUM(total_cents),0) AS cents
+          FROM sale_returns WHERE sale_id = ? AND id <> ?`).get(sale.id, returnId).cents;
+        const priorEarnReversal = database.prepare(`SELECT COALESCE(SUM(amount_cents),0) AS cents FROM loyalty_ledger
+          WHERE sale_id = ? AND kind = 'RETURN_EARN'`).get(sale.id).cents;
+        const priorRedeemRestore = database.prepare(`SELECT COALESCE(SUM(amount_cents),0) AS cents FROM loyalty_ledger
+          WHERE sale_id = ? AND kind = 'RETURN_REDEEM'`).get(sale.id).cents;
+        const returnedShare = sale.total_cents > 0
+          ? Math.min(sale.total_cents, previouslyRefunded + totalCents) / sale.total_cents : 0;
+        const targetEarnReversal = Math.round(earned * returnedShare);
+        const targetRedeemRestore = Math.round(redeemed * returnedShare);
+        for (const [kind, amount] of [
+          ['RETURN_EARN', -targetEarnReversal - priorEarnReversal],
+          ['RETURN_REDEEM', targetRedeemRestore - priorRedeemRestore],
+        ]) if (amount) database.prepare(`INSERT INTO loyalty_ledger
+          (id,organization_id,customer_id,sale_id,return_id,amount_cents,kind,created_at)
+          VALUES (?,?,?,?,?,?,?,?)`).run(randomUUID(), activeOrganizationId, sale.customer_id,
+            sale.id, returnId, amount, kind, createdAt);
+      }
       return {
         snapshot: getSnapshot(),
         saleReturn: { number: returnNumber, total: formatMoney(totalCents) },
@@ -3947,6 +4205,14 @@ function createPdvDatabase(filename, options = {}) {
           WHERE sale_id = ? AND status IN ('PENDING_CONFIGURATION', 'READY_FOR_INTEGRATION')`,
         )
         .run(nowIso(), sale.id);
+      if (sale.customer_id) {
+        const ledgerTotal = database.prepare(`SELECT COALESCE(SUM(amount_cents),0) AS cents
+          FROM loyalty_ledger WHERE sale_id = ?`).get(sale.id).cents;
+        if (ledgerTotal) database.prepare(`INSERT INTO loyalty_ledger
+          (id,organization_id,customer_id,sale_id,return_id,amount_cents,kind,created_at)
+          VALUES (?,?,?,?,?,?,?,?)`).run(randomUUID(), activeOrganizationId, sale.customer_id,
+            sale.id, null, -ledgerTotal, 'CANCEL', nowIso());
+      }
       return getSnapshot();
     });
   }
@@ -4095,6 +4361,24 @@ function createPdvDatabase(filename, options = {}) {
   }
 
   function finalizeSale(input) {
+    const operationId = String(input.operationId ?? '').trim();
+    if (operationId && !/^[0-9a-f]{8}-[0-9a-f-]{27,}$/i.test(operationId))
+      throw new Error('Identificador da operação inválido.');
+    const operationHash = operationId
+      ? createHash('sha256').update(JSON.stringify({ ...input, operationId: undefined })).digest('hex')
+      : null;
+    if (operationId) {
+      const previous = database.prepare(`SELECT sale_number, total_cents, change_cents, operation_hash
+        FROM sales WHERE organization_id = ? AND operation_id = ?`).get(activeOrganizationId, operationId);
+      if (previous) {
+        if (previous.operation_hash !== operationHash)
+          throw new Error('Identificador de venda já utilizado com dados diferentes.');
+        return { snapshot: getSnapshot(), receipt: {
+          number: previous.sale_number, total: formatMoney(previous.total_cents),
+          change: formatMoney(previous.change_cents),
+        } };
+      }
+    }
     const session = getOpenCash.get();
     if (!session) throw new Error('Abra o caixa antes de finalizar uma venda.');
     if (!Array.isArray(input.items) || input.items.length === 0)
@@ -4115,6 +4399,7 @@ function createPdvDatabase(filename, options = {}) {
       const interstate = Boolean(
         issuerState && destinationState && issuerState !== destinationState,
       );
+      const promotions = activePromotions();
       const normalizedItems = input.items.map((item) => {
         const storedProduct = database
           .prepare(
@@ -4145,28 +4430,38 @@ function createPdvDatabase(filename, options = {}) {
         if (product.tracks_inventory && product.stock_units < quantityUnits)
           throw new Error(`Estoque insuficiente para ${product.name}.`);
         const grossCents = Math.round((product.price_cents * quantityUnits) / QUANTITY_SCALE);
-        const discountCents = moneyToCents(item.discount ?? '0', 'Desconto do item');
+        const manualDiscountCents = moneyToCents(item.discount ?? '0', 'Desconto do item');
+        const promotion = promotionFor(product, promotions);
+        const promotionDiscountCents = promotion ? Math.round(grossCents * promotion.rate_basis / 10_000) : 0;
+        const discountCents = manualDiscountCents + promotionDiscountCents;
         if (discountCents > grossCents)
-          throw new Error(`Desconto maior que o valor de ${product.name}.`);
+          throw new Error(`Os descontos superam o valor de ${product.name}.`);
         return {
           product,
           quantityUnits,
           grossCents,
           discountCents,
+          promotionId: promotion?.id ?? null,
+          promotionDiscountCents,
           totalCents: grossCents - discountCents,
         };
       });
       const itemsTotal = normalizedItems.reduce((sum, item) => sum + item.totalCents, 0);
       const saleDiscountCents = moneyToCents(input.saleDiscount ?? '0', 'Desconto da venda');
       if (saleDiscountCents > itemsTotal) throw new Error('Desconto maior que o total da venda.');
-      const totalCents = itemsTotal - saleDiscountCents;
+      const redeemedCents = moneyToCents(input.redeemCashback ?? '0', 'Resgate de cashback');
+      if (redeemedCents > 0 && !customer) throw new Error('Selecione um cliente para resgatar cashback.');
+      if (redeemedCents > itemsTotal - saleDiscountCents ||
+          (customer && redeemedCents > Math.max(0, loyaltyBalance(customer.id))))
+        throw new Error('Resgate de cashback excede o saldo disponível ou o valor da venda.');
+      const totalCents = itemsTotal - saleDiscountCents - redeemedCents;
       let allocatedSaleDiscount = 0;
       const persistedItems = normalizedItems.map((item, index) => {
         const saleDiscountShare =
           index === normalizedItems.length - 1
-            ? saleDiscountCents - allocatedSaleDiscount
+            ? saleDiscountCents + redeemedCents - allocatedSaleDiscount
             : itemsTotal > 0
-              ? Math.floor((saleDiscountCents * item.totalCents) / itemsTotal)
+              ? Math.floor(((saleDiscountCents + redeemedCents) * item.totalCents) / itemsTotal)
               : 0;
         allocatedSaleDiscount += saleDiscountShare;
         const fiscalBaseCents = Math.max(0, item.totalCents - saleDiscountShare);
@@ -4246,7 +4541,7 @@ function createPdvDatabase(filename, options = {}) {
         };
       });
       const discountsCents =
-        normalizedItems.reduce((sum, item) => sum + item.discountCents, 0) + saleDiscountCents;
+        normalizedItems.reduce((sum, item) => sum + item.discountCents, 0) + saleDiscountCents + redeemedCents;
       const paymentSettings = database.prepare('SELECT * FROM payment_settings WHERE id = 1').get();
       const payments = input.payments.map((payment) => {
         const method = String(payment.method ?? '').toUpperCase();
@@ -4341,13 +4636,15 @@ function createPdvDatabase(filename, options = {}) {
       database
         .prepare(
           `INSERT INTO sales
-        (id, organization_id, sale_number, cash_session_id, customer_id, customer_name, customer_document,
+        (id, organization_id, operation_id, operation_hash, sale_number, cash_session_id, customer_id, customer_name, customer_document,
          subtotal_cents, discount_cents, total_cents, paid_cents, change_cents, status, created_at, completed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', ?, ?)`,
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', ?, ?)`,
         )
         .run(
           saleId,
           activeOrganizationId,
+          operationId || null,
+          operationHash,
           sequence,
           session.id,
           customer?.id ?? null,
@@ -4450,6 +4747,9 @@ function createPdvDatabase(filename, options = {}) {
             item.selectiveTaxAmountCents,
             saleItemId,
           );
+        if (item.promotionId) database.prepare(`INSERT INTO sale_promotions
+          (sale_item_id,promotion_id,discount_cents) VALUES (?,?,?)`)
+          .run(saleItemId, item.promotionId, item.promotionDiscountCents);
         if (item.product.tracks_inventory) {
           const balance = item.product.stock_units - item.quantityUnits;
           database
@@ -4542,6 +4842,30 @@ function createPdvDatabase(filename, options = {}) {
         payments,
         createdAt: completedAt,
       });
+      if (customer) {
+        const earnBasis = database.prepare(`SELECT earn_basis FROM loyalty_settings WHERE organization_id = ?`)
+          .get(activeOrganizationId)?.earn_basis ?? 500;
+        const earnedCents = Math.round(totalCents * earnBasis / 10_000);
+        const insertLedger = database.prepare(`INSERT INTO loyalty_ledger
+          (id,organization_id,customer_id,sale_id,return_id,amount_cents,kind,created_at)
+          VALUES (?,?,?,?,?,?,?,?)`);
+        if (redeemedCents) insertLedger.run(randomUUID(), activeOrganizationId, customer.id,
+          saleId, null, -redeemedCents, 'REDEEM', completedAt);
+        if (earnedCents) insertLedger.run(randomUUID(), activeOrganizationId, customer.id,
+          saleId, null, earnedCents, 'EARN', completedAt);
+      }
+      database.prepare(`INSERT INTO sync_outbox
+        (id, organization_id, operation_id, event_type, payload_json, created_at)
+        VALUES (?, ?, ?, 'SALE_COMPLETED', ?, ?)`).run(
+        randomUUID(), activeOrganizationId, operationId || saleId,
+        JSON.stringify({ saleId, saleNumber: sequence, customerId: customer?.id ?? null,
+          totalCents, completedAt, items: persistedItems.map((item) => ({
+            productId: item.product.id, quantityUnits: item.quantityUnits,
+            totalCents: item.totalCents,
+          })), payments: payments.map((payment) => ({ method: payment.method,
+            amountCents: payment.amountCents, transactionId: payment.transactionId || null })) }),
+        completedAt,
+      );
       return {
         snapshot: getSnapshot(),
         receipt: {
@@ -4551,6 +4875,21 @@ function createPdvDatabase(filename, options = {}) {
         },
       };
     });
+  }
+
+  function listPendingSyncEvents(limit = 100) {
+    const count = Math.min(500, Math.max(1, Number(limit) || 100));
+    return database.prepare(`SELECT id, operation_id AS operationId, event_type AS eventType,
+      payload_json AS payloadJson, created_at AS createdAt
+      FROM sync_outbox WHERE organization_id = ? AND acknowledged_at IS NULL
+      ORDER BY created_at, id LIMIT ?`).all(activeOrganizationId, count);
+  }
+
+  function acknowledgeSyncEvent(id, remoteReceipt) {
+    if (!String(remoteReceipt ?? '').trim()) throw new Error('Confirmação remota inválida.');
+    return database.prepare(`UPDATE sync_outbox SET acknowledged_at = ?, remote_receipt = ?
+      WHERE id = ? AND organization_id = ? AND acknowledged_at IS NULL`)
+      .run(nowIso(), String(remoteReceipt), id, activeOrganizationId).changes === 1;
   }
 
   return {
@@ -4578,12 +4917,17 @@ function createPdvDatabase(filename, options = {}) {
     getReports,
     getExportRows,
     getSnapshot,
+    savePromotion,
+    saveLoyaltySettings,
+    quoteSale,
     openCash,
     closeCash,
     createProduct,
     updateProduct,
     setProductActive,
     adjustStock,
+    applyInventoryCountBatch,
+    getCustomerHistory,
     createCustomer,
     createSupplier,
     setSupplierActive,
@@ -4604,6 +4948,8 @@ function createPdvDatabase(filename, options = {}) {
     registerSaleReturn,
     cancelSale,
     finalizeSale,
+    listPendingSyncEvents,
+    acknowledgeSyncEvent,
     close: () => database.close(),
   };
 }

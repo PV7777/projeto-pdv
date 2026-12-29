@@ -47,6 +47,24 @@ npm run build:desktop
 
 O arquivo final sera criado na pasta `release`.
 
+Para gerar o instalador Windows com atalhos:
+
+```bash
+npm run build:installer
+```
+
+O painel de emissão de licenças fica em `http://localhost:3000/api/v1/licenses/admin/panel`
+quando a API está em execução. Ele usa `LICENSE_ADMIN_TOKEN`, que deve ser definido com um
+segredo próprio em produção. O modo multicaixa central ainda está em preparação; consulte
+[`ADR-004`](docs/architecture/ADR-004-multicaixa-sincronizacao.md).
+
+Para cadastrar uma instalação nova, emita primeiro um convite de acesso único no mesmo painel.
+O cliente informa o convite na primeira abertura, cria o administrador e recebe automaticamente
+o código da empresa associado ao convite. O primeiro cadastro exige acesso ao servidor de licenças.
+Se o servidor não estiver no computador local, informe sua URL HTTPS na tela inicial; o endereço
+será guardado para a ativação e validação posterior da licença. Instalações já cadastradas
+continuam entrando normalmente.
+
 Com a API e o frontend em execução de desenvolvimento:
 
 - Interface: `http://localhost:5174`
