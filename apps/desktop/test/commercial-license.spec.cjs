@@ -72,3 +72,32 @@ test('validação antiga não sobrescreve uma licença recém-ativada', async ()
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('licença ativada continua legível quando a chave do Windows muda', async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'pdv-license-portable-'));
+  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const identity = { organizationCode: 'EMP-1234ABCD', installationId: 'installation-1' };
+  const payload = Buffer.from(JSON.stringify({ version: 1, ...identity,
+    deviceFingerprint: machineFingerprint(),
+    expiresAt: new Date(Date.now() + 86_400_000).toISOString(), offlineGraceDays: 0,
+  })).toString('base64url');
+  const token = `${payload}.${sign(null, Buffer.from(payload), privateKey).toString('base64url')}`;
+  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const originalFetch = global.fetch;
+  try {
+    global.fetch = async () => ({ ok: true, json: async () => ({ token }) });
+    const manager = createCommercialLicenseManager({ userDataPath: directory,
+      safeStorage: { isEncryptionAvailable: () => true,
+        encryptString: () => { throw new Error('não deve cifrar'); } },
+      serverUrl: 'https://licenses.invalid', publicKeyPem });
+    assert.equal((await manager.activate('code', identity)).status, 'ACTIVE');
+    const reopened = createCommercialLicenseManager({ userDataPath: directory,
+      safeStorage: { isEncryptionAvailable: () => true,
+        decryptString: () => { throw new Error('chave diferente'); } },
+      serverUrl: 'https://licenses.invalid', publicKeyPem });
+    assert.equal(reopened.load(identity).status, 'ACTIVE');
+  } finally {
+    global.fetch = originalFetch;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});

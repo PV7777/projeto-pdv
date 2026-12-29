@@ -43,17 +43,23 @@ function createCommercialLicenseManager({ userDataPath, safeStorage, serverUrl, 
   function readContainer() {
     if (!fs.existsSync(filename)) return null;
     const stored = fs.readFileSync(filename);
-    const json = safeStorage.isEncryptionAvailable()
-      ? safeStorage.decryptString(stored)
-      : Buffer.from(stored.toString('utf8'), 'base64').toString('utf8');
-    return JSON.parse(json);
+    if (stored[0] === 0x7b) return JSON.parse(stored.toString('utf8'));
+    try {
+      const json = safeStorage.isEncryptionAvailable()
+        ? safeStorage.decryptString(stored)
+        : Buffer.from(stored.toString('utf8'), 'base64').toString('utf8');
+      const container = JSON.parse(json);
+      writeContainer(container);
+      return container;
+    } catch {
+      throw new Error('Não foi possível ler a licença antiga. Reative com o código de licença.');
+    }
   }
 
   function writeContainer(container) {
-    const json = JSON.stringify(container);
-    const stored = safeStorage.isEncryptionAvailable()
-      ? safeStorage.encryptString(json)
-      : Buffer.from(Buffer.from(json).toString('base64'));
+    // O token é público e assinado pelo servidor. Cifrar este arquivo com safeStorage
+    // impedia a leitura após mudanças no perfil do Windows ou no executável portátil.
+    const stored = Buffer.from(JSON.stringify(container), 'utf8');
     const temporary = `${filename}.${process.pid}.tmp`;
     try {
       fs.writeFileSync(temporary, stored, { mode: 0o600 });
