@@ -454,6 +454,16 @@ function createPdvDatabase(filename, options = {}) {
       operator_name TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS sale_cancellations (
+      sale_id TEXT PRIMARY KEY REFERENCES sales(id),
+      organization_id TEXT NOT NULL,
+      cash_session_id TEXT NOT NULL REFERENCES cash_sessions(id),
+      refund_method TEXT NOT NULL CHECK (refund_method IN ('CASH', 'PIX', 'DEBIT', 'CREDIT')),
+      refund_cents INTEGER NOT NULL CHECK (refund_cents >= 0),
+      refund_reference TEXT NOT NULL DEFAULT '',
+      operator_name TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS sale_return_items (
       id TEXT PRIMARY KEY,
       return_id TEXT NOT NULL REFERENCES sale_returns(id),
@@ -751,6 +761,7 @@ function createPdvDatabase(filename, options = {}) {
   );
   CREATE INDEX IF NOT EXISTS sync_outbox_pending_idx ON sync_outbox(acknowledged_at, created_at);`);
   ensureColumn('quotations', 'sold_sale_id', 'TEXT');
+  ensureColumn('sale_returns', 'refund_reference', "TEXT NOT NULL DEFAULT ''");
   ensureColumn('sync_outbox', 'attempt_count', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('sync_outbox', 'last_attempt_at', 'TEXT');
   ensureColumn('sync_outbox', 'next_attempt_at', 'TEXT');
@@ -1002,7 +1013,7 @@ function createPdvDatabase(filename, options = {}) {
     const sales = database
       .prepare(
         `SELECT COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN total_cents ELSE 0 END), 0) AS sales_total,
-          COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN change_cents ELSE 0 END), 0) AS change,
+          COALESCE(SUM(change_cents), 0) AS change,
           COUNT(CASE WHEN status = 'COMPLETED' THEN 1 END) AS sales_count
         FROM sales WHERE cash_session_id = ?`,
       )
@@ -1012,7 +1023,7 @@ function createPdvDatabase(filename, options = {}) {
         `SELECT COALESCE(SUM(CASE WHEN p.method = 'CASH' THEN p.amount_cents ELSE 0 END), 0) AS cash_sales,
           COALESCE(SUM(CASE WHEN p.method <> 'CASH' THEN p.amount_cents ELSE 0 END), 0) AS non_cash_sales
         FROM payments p JOIN sales s ON s.id = p.sale_id
-        WHERE s.cash_session_id = ? AND s.status = 'COMPLETED'`,
+        WHERE s.cash_session_id = ?`,
       )
       .get(session.id);
     const cashSalesData = {
@@ -1027,6 +1038,9 @@ function createPdvDatabase(filename, options = {}) {
         `SELECT COALESCE(SUM(total_cents), 0) AS total FROM sale_returns
         WHERE cash_session_id = ? AND refund_method = 'CASH'`,
       )
+      .get(session.id).total;
+    const cashCancellations = database.prepare(`SELECT COALESCE(SUM(refund_cents), 0) AS total
+      FROM sale_cancellations WHERE cash_session_id = ? AND refund_method = 'CASH'`)
       .get(session.id).total;
     const receivableCash = database
       .prepare(
@@ -1046,7 +1060,8 @@ function createPdvDatabase(filename, options = {}) {
       cashSalesData.cash_sales +
       receivableCash -
       cashSalesData.change -
-      cashReturns +
+      cashReturns -
+      cashCancellations +
       movements.supplies -
       movements.withdrawals;
     const suspended = database
@@ -1058,7 +1073,7 @@ function createPdvDatabase(filename, options = {}) {
       cashSales: formatMoney(cashSalesData.cash_sales),
       nonCashSales: formatMoney(cashSalesData.non_cash_sales),
       receivableCash: formatMoney(receivableCash),
-      cashReturns: formatMoney(cashReturns),
+      cashReturns: formatMoney(cashReturns + cashCancellations),
       change: formatMoney(cashSalesData.change),
       supplies: formatMoney(movements.supplies),
       withdrawals: formatMoney(movements.withdrawals),
@@ -1238,8 +1253,12 @@ function createPdvDatabase(filename, options = {}) {
       .prepare(
         `SELECT s.id, s.sale_number, s.total_cents, s.discount_cents, s.paid_cents,
           s.change_cents, s.completed_at, s.status, s.customer_name, s.customer_document,
-          s.cancelled_at, s.cancellation_reason, c.operator_name
+          s.cancelled_at, s.cancellation_reason, c.operator_name,
+          sc.refund_method AS cancellation_refund_method,
+          sc.refund_cents AS cancellation_refund_cents,
+          sc.refund_reference AS cancellation_refund_reference
         FROM sales s JOIN cash_sessions c ON c.id = s.cash_session_id
+        LEFT JOIN sale_cancellations sc ON sc.sale_id = s.id
         WHERE s.organization_id = ?
         ORDER BY s.sale_number DESC LIMIT 20`,
       )
@@ -1328,6 +1347,9 @@ function createPdvDatabase(filename, options = {}) {
           customerDocument: row.customer_document ?? '',
           cancelledAt: row.cancelled_at,
           cancellationReason: row.cancellation_reason,
+          cancellationRefundMethod: row.cancellation_refund_method ?? '',
+          cancellationRefund: formatMoney(row.cancellation_refund_cents ?? 0),
+          cancellationRefundReference: row.cancellation_refund_reference ?? '',
           fiscalTotal: formatMoney(
             items.reduce((total, item) => total + moneyToCents(item.fiscal.totalTax), 0),
           ),
@@ -1446,7 +1468,15 @@ function createPdvDatabase(filename, options = {}) {
             createdAt: row.created_at,
           }))
       : [];
-    const cashEvents = [...cashMovements, ...cashReturns].sort((left, right) =>
+    const cashCancellations = session
+      ? database.prepare(`SELECT sc.sale_id, sc.refund_cents, sc.created_at,
+          s.sale_number FROM sale_cancellations sc JOIN sales s ON s.id = sc.sale_id
+          WHERE sc.cash_session_id = ? AND sc.refund_method = 'CASH'`)
+          .all(session.id).map((row) => ({ id: `cancel-${row.sale_id}`, type: 'RETURN',
+            amount: formatMoney(row.refund_cents),
+            reason: `Cancelamento da venda #${row.sale_number}`, createdAt: row.created_at }))
+      : [];
+    const cashEvents = [...cashMovements, ...cashReturns, ...cashCancellations].sort((left, right) =>
       right.createdAt.localeCompare(left.createdAt),
     );
     const users = database
@@ -2823,7 +2853,7 @@ function createPdvDatabase(filename, options = {}) {
       .prepare(
         `SELECT COALESCE(SUM(p.amount_cents), 0) AS total
         FROM payments p JOIN sales s ON s.id = p.sale_id
-        WHERE s.cash_session_id = ? AND s.status = 'COMPLETED' AND p.method = 'CASH'`,
+        WHERE s.cash_session_id = ? AND p.method = 'CASH'`,
       )
       .get(session.id).total;
     const cashReturns = database
@@ -2831,6 +2861,9 @@ function createPdvDatabase(filename, options = {}) {
         `SELECT COALESCE(SUM(total_cents), 0) AS total FROM sale_returns
         WHERE cash_session_id = ? AND refund_method = 'CASH'`,
       )
+      .get(session.id).total;
+    const cashCancellations = database.prepare(`SELECT COALESCE(SUM(refund_cents), 0) AS total
+      FROM sale_cancellations WHERE cash_session_id = ? AND refund_method = 'CASH'`)
       .get(session.id).total;
     const receivableCash = database
       .prepare(
@@ -2841,7 +2874,7 @@ function createPdvDatabase(filename, options = {}) {
     const change = database
       .prepare(
         `SELECT COALESCE(SUM(change_cents), 0) AS total
-        FROM sales WHERE cash_session_id = ? AND status = 'COMPLETED'`,
+        FROM sales WHERE cash_session_id = ?`,
       )
       .get(session.id).total;
     const movements = database
@@ -2852,7 +2885,8 @@ function createPdvDatabase(filename, options = {}) {
       )
       .get(session.id).total;
     const expectedCents =
-      session.opening_cents + cashSales + receivableCash - change + movements - cashReturns;
+      session.opening_cents + cashSales + receivableCash - change + movements -
+      cashReturns - cashCancellations;
     const differenceCents = countedCents - expectedCents;
     const closedAt = nowIso();
     database
@@ -2871,7 +2905,7 @@ function createPdvDatabase(filename, options = {}) {
         expectedAmount: formatMoney(expectedCents),
         countedAmount: formatMoney(countedCents),
         differenceAmount: formatMoney(differenceCents),
-        cashReturns: formatMoney(cashReturns),
+        cashReturns: formatMoney(cashReturns + cashCancellations),
         receivableCash: formatMoney(receivableCash),
       },
     };
@@ -4090,6 +4124,10 @@ function createPdvDatabase(filename, options = {}) {
     const refundMethod = String(input.refundMethod ?? '').toUpperCase();
     if (!new Set(['CASH', 'PIX', 'DEBIT', 'CREDIT']).has(refundMethod))
       throw new Error('Forma de restituição inválida.');
+    const refundReference = String(input.refundReference ?? '').trim();
+    if (refundMethod !== 'CASH' && refundReference.length < 5)
+      throw new Error('Informe a referência do estorno realizado fora do PDV.');
+    if (refundReference.length > 100) throw new Error('Referência do estorno muito longa.');
     if (!Array.isArray(input.items) || input.items.length === 0)
       throw new Error('Selecione ao menos um item para devolver.');
     return withTransaction(database, () => {
@@ -4164,8 +4202,8 @@ function createPdvDatabase(filename, options = {}) {
         .prepare(
           `INSERT INTO sale_returns
           (id, organization_id, return_number, sale_id, cash_session_id, refund_method,
-           total_cents, reason, operator_name, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           total_cents, reason, operator_name, created_at, refund_reference)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           returnId,
@@ -4178,6 +4216,7 @@ function createPdvDatabase(filename, options = {}) {
           reason,
           String(input.operatorName ?? '').trim(),
           createdAt,
+          refundReference,
         );
       const insertReturnItem = database.prepare(
         `INSERT INTO sale_return_items
@@ -4244,6 +4283,15 @@ function createPdvDatabase(filename, options = {}) {
           VALUES (?,?,?,?,?,?,?,?)`).run(randomUUID(), activeOrganizationId, sale.customer_id,
             sale.id, returnId, amount, kind, createdAt);
       }
+      database.prepare(`INSERT INTO sync_outbox
+        (id, organization_id, operation_id, event_type, payload_json, created_at)
+        VALUES (?, ?, ?, 'SALE_RETURNED', ?, ?)`)
+        .run(randomUUID(), activeOrganizationId, returnId,
+          JSON.stringify({ returnId, saleId: sale.id, saleNumber: sale.sale_number,
+            returnNumber, totalCents, refundMethod, items: returnedItems.map((item) => ({
+              saleItemId: item.item.id, productId: item.item.product_id,
+              quantityUnits: item.quantityUnits, refundCents: item.refundCents,
+            })) }), createdAt);
       return {
         snapshot: getSnapshot(),
         saleReturn: { number: returnNumber, total: formatMoney(totalCents) },
@@ -4252,8 +4300,15 @@ function createPdvDatabase(filename, options = {}) {
   }
 
   function cancelSale(input) {
+    const session = getOpenCash.get();
+    if (!session) throw new Error('Abra o caixa antes de cancelar uma venda.');
     const reason = String(input.reason ?? '').trim();
     if (reason.length < 5) throw new Error('O motivo deve possuir ao menos 5 caracteres.');
+    const refundMethod = String(input.refundMethod ?? 'CASH').toUpperCase();
+    if (!new Set(['CASH', 'PIX', 'DEBIT', 'CREDIT']).has(refundMethod))
+      throw new Error('Forma de restituição inválida.');
+    const refundReference = String(input.refundReference ?? '').trim();
+    if (refundReference.length > 100) throw new Error('Referência do estorno muito longa.');
     return withTransaction(database, () => {
       const sale = database
         .prepare(
@@ -4274,6 +4329,18 @@ function createPdvDatabase(filename, options = {}) {
         .get(sale.id).total;
       if (receiptCount > 0)
         throw new Error('Venda com parcela já recebida não pode ser cancelada sem conciliação.');
+      const paidNow = database.prepare(`SELECT COALESCE(SUM(CASE WHEN method <> 'STORE_CREDIT'
+        THEN amount_cents ELSE 0 END), 0) AS cents FROM payments WHERE sale_id = ?`)
+        .get(sale.id).cents;
+      const refundCents = Math.max(0, paidNow - sale.change_cents);
+      if (refundCents > 0 && refundMethod !== 'CASH' && refundReference.length < 5)
+        throw new Error('Informe a referência do estorno realizado fora do PDV.');
+      const cancelledAt = nowIso();
+      database.prepare(`INSERT INTO sale_cancellations
+        (sale_id, organization_id, cash_session_id, refund_method, refund_cents,
+         refund_reference, operator_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+        .run(sale.id, activeOrganizationId, session.id, refundMethod, refundCents,
+          refundReference, String(input.operatorName ?? '').trim(), cancelledAt);
       const items = database
         .prepare(
           'SELECT product_id, quantity_units, tracks_inventory FROM sale_items WHERE sale_id = ?',
@@ -4309,7 +4376,7 @@ function createPdvDatabase(filename, options = {}) {
         .prepare(
           "UPDATE sales SET status = 'CANCELLED', cancelled_at = ?, cancellation_reason = ? WHERE id = ?",
         )
-        .run(nowIso(), reason, sale.id);
+        .run(cancelledAt, reason, sale.id);
       database
         .prepare("UPDATE receivables SET status = 'CANCELLED', updated_at = ? WHERE sale_id = ?")
         .run(nowIso(), sale.id);
@@ -4327,6 +4394,12 @@ function createPdvDatabase(filename, options = {}) {
           VALUES (?,?,?,?,?,?,?,?)`).run(randomUUID(), activeOrganizationId, sale.customer_id,
             sale.id, null, -ledgerTotal, 'CANCEL', nowIso());
       }
+      database.prepare(`INSERT INTO sync_outbox
+        (id, organization_id, operation_id, event_type, payload_json, created_at)
+        VALUES (?, ?, ?, 'SALE_CANCELLED', ?, ?)`)
+        .run(randomUUID(), activeOrganizationId, sale.id,
+          JSON.stringify({ saleId: sale.id, saleNumber: sale.sale_number,
+            refundCents, refundMethod, cancelledAt }), cancelledAt);
       return getSnapshot();
     });
   }
@@ -5031,10 +5104,9 @@ function createPdvDatabase(filename, options = {}) {
       AND NOT EXISTS (SELECT 1 FROM sync_outbox AS earlier
         WHERE earlier.organization_id = event.organization_id
           AND earlier.acknowledged_at IS NULL
-          AND (earlier.created_at < event.created_at OR
-            (earlier.created_at = event.created_at AND earlier.id < event.id))
+          AND earlier.rowid < event.rowid
           AND earlier.next_attempt_at > ?)
-      ORDER BY created_at, id LIMIT ?`).all(activeOrganizationId, nowIso(), nowIso(), count);
+      ORDER BY event.rowid LIMIT ?`).all(activeOrganizationId, nowIso(), nowIso(), count);
   }
 
   function getSyncStatus() {

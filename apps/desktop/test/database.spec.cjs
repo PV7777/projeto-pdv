@@ -110,6 +110,32 @@ test('orçamento persiste, exige validade e vira venda uma única vez', () => {
   } finally { database.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
+test('cancelamento em outro turno registra restituição e ajusta o caixa atual', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'pdv-cancellation-cash-'));
+  const database = createPdvDatabase(path.join(directory, 'pdv.sqlite'));
+  try {
+    const admin = database.bootstrapAdmin({ name: 'Admin', companyName: 'Empresa teste',
+      username: 'admin', password: 'Teste@123' });
+    const product = database.createProduct({ sku: 'CANCEL-1', barcode: '789000000779',
+      name: 'Produto teste', unit: 'UN', price: '10', stock: '2', itemType: 'RESALE',
+      tracksInventory: 'on', ncm: '19053100', cfop: '5102', taxCode: '102' }, admin).products[0];
+    database.openCash({ operatorName: 'Admin', openingAmount: '0' });
+    database.finalizeSale({ items: [{ productId: product.id, quantity: '1', discount: '0' }],
+      saleDiscount: '0', payments: [{ method: 'CASH', amount: '10' }] });
+    assert.equal(database.closeCash({ countedAmount: '10' }).summary.expectedAmount, '10.00');
+    database.openCash({ operatorName: 'Admin', openingAmount: '20' });
+    const snapshot = database.cancelSale({ saleNumber: 1, reason: 'Cliente desistiu',
+      refundMethod: 'CASH', operatorName: 'Admin' });
+    assert.equal(snapshot.cashSummary.expectedAmount, '10.00');
+    assert.equal(snapshot.cashSummary.cashReturns, '10.00');
+    assert.equal(snapshot.recentSales[0].cancellationRefund, '10.00');
+    assert.equal(snapshot.products.find((item) => item.id === product.id).stock, '2');
+    assert.equal(database.closeCash({ countedAmount: '10' }).summary.expectedAmount, '10.00');
+    assert.deepEqual(database.listPendingSyncEvents().map((event) => event.eventType),
+      ['SALE_COMPLETED', 'SALE_CANCELLED']);
+  } finally { database.close(); rmSync(directory, { recursive: true, force: true }); }
+});
+
 test('promoções locais e cashback conciliam venda, resgate, devolução e cancelamento', () => {
   const directory = mkdtempSync(path.join(tmpdir(), 'pdv-commercial-'));
   const filename = path.join(directory, 'pdv.sqlite');
@@ -760,7 +786,11 @@ test('controla estoque por tipo de item e preserva o saldo em cancelamentos', ()
     }).snapshot;
     assert.equal(snapshot.products.find((item) => item.id === product.id).stock, '1');
 
+    assert.throws(() => database.cancelSale({ saleNumber: 1,
+      reason: 'Cancelamento de PIX', refundMethod: 'PIX' }), /referência do estorno/);
+
     snapshot = database.cancelSale({ saleNumber: 2, reason: 'Teste de cancelamento' });
+    assert.equal(snapshot.cashSummary.expectedAmount, '0.00');
     assert.equal(snapshot.products.find((item) => item.id === product.id).stock, '2');
     const productMovements = snapshot.inventoryMovements.filter(
       (movement) => movement.productId === product.id,
@@ -770,6 +800,11 @@ test('controla estoque por tipo de item e preserva o saldo em cancelamentos', ()
       productMovements.some((movement) => movement.type === 'SALE' && movement.saleNumber === 2),
     );
     assert.ok(productMovements.some((movement) => movement.reason === 'Estorno da venda'));
+    snapshot = database.cancelSale({ saleNumber: 1, reason: 'Cancelamento de PIX',
+      refundMethod: 'PIX', refundReference: 'ESTORNO-PIX-001' });
+    assert.equal(snapshot.cashSummary.expectedAmount, '0.00');
+    assert.equal(snapshot.recentSales.find((sale) => sale.number === 1).cancellationRefundReference,
+      'ESTORNO-PIX-001');
     const reports = database.getReports({ from: '2000-01-01', to: '2100-01-01' });
     assert.ok(reports.lowStock.some((item) => item.sku === 'PROD-1' && item.minimumStock === '3'));
 
@@ -1013,6 +1048,7 @@ test('registra devoluções parciais, recompõe estoque e desconta reembolso do 
       saleNumber: 1,
       operatorName: 'Admin',
       refundMethod: 'PIX',
+      refundReference: 'PIX-ESTORNO-TESTE',
       reason: 'Restante devolvido',
       items: [{ saleItemId: saleItem.id, quantity: '2' }],
     });
@@ -1020,6 +1056,8 @@ test('registra devoluções parciais, recompõe estoque e desconta reembolso do 
     assert.equal(result.snapshot.products.find((item) => item.id === product.id).stock, '5');
     assert.equal(result.snapshot.recentSales[0].returnStatus, 'FULL');
     assert.equal(result.snapshot.recentSales[0].returnedTotal, '27.00');
+    assert.equal(database.listPendingSyncEvents().filter((event) =>
+      event.eventType === 'SALE_RETURNED').length, 2);
     assert.throws(
       () =>
         database.registerSaleReturn({

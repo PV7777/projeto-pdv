@@ -111,6 +111,9 @@ type Snapshot = {
     customerDocument: string;
     cancelledAt: string | null;
     cancellationReason: string | null;
+    cancellationRefundMethod: '' | 'CASH' | 'PIX' | 'DEBIT' | 'CREDIT';
+    cancellationRefund: string;
+    cancellationRefundReference: string;
     returnedTotal: string;
     returnStatus: 'NONE' | 'PARTIAL' | 'FULL';
     fiscalTotal: string;
@@ -575,6 +578,7 @@ declare global {
       returnSale(input: {
         saleNumber: number;
         refundMethod: 'CASH' | 'PIX' | 'DEBIT' | 'CREDIT';
+        refundReference?: string;
         reason: string;
         items: { saleItemId: string; quantity: string }[];
       }): Promise<{
@@ -704,7 +708,8 @@ declare global {
         snapshot: Snapshot;
         summary: { total: number; ready: number; pending: number };
       }>;
-      cancelSale(input: { saleNumber: number; reason: string }): Promise<Snapshot>;
+      cancelSale(input: { saleNumber: number; reason: string;
+        refundMethod: 'CASH' | 'PIX' | 'DEBIT' | 'CREDIT'; refundReference?: string }): Promise<Snapshot>;
       createUser(input: {
         name: string;
         username: string;

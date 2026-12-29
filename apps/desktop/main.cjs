@@ -906,7 +906,7 @@ function registerPdvHandlers() {
       pdvDatabase.revalidateFiscalQueue(currentUser),
     ),
     'pdv:cancel-sale': requireLicensedPermission('SALES_OVERRIDE', (input) =>
-      pdvDatabase.cancelSale(input),
+      pdvDatabase.cancelSale({ ...input, operatorName: currentUser.name }),
     ),
     'pdv:create-user': requireAdmin((input) => pdvDatabase.createUser(input, currentUser)),
     'pdv:update-user-permissions': requireAdmin((input) =>

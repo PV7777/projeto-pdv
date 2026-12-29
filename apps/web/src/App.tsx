@@ -276,6 +276,9 @@ type RecentSale = {
   customerDocument: string;
   cancelledAt: string | null;
   cancellationReason: string | null;
+  cancellationRefundMethod: '' | 'CASH' | 'PIX' | 'DEBIT' | 'CREDIT';
+  cancellationRefund: string;
+  cancellationRefundReference: string;
   returnedTotal: string;
   returnStatus: 'NONE' | 'PARTIAL' | 'FULL';
   items: {
@@ -2271,6 +2274,8 @@ export function App() {
         await window.pdvDesktop!.cancelSale({
           saleNumber: selectedSale!,
           reason: String(data.get('reason')),
+          refundMethod: String(data.get('refundMethod')) as 'CASH' | 'PIX' | 'DEBIT' | 'CREDIT',
+          refundReference: String(data.get('refundReference') ?? ''),
         }),
       );
       setDialog(null);
@@ -2411,6 +2416,7 @@ export function App() {
       const result = await window.pdvDesktop!.returnSale({
         saleNumber: sale.number,
         refundMethod: String(data.get('refundMethod')) as 'CASH' | 'PIX' | 'DEBIT' | 'CREDIT',
+        refundReference: String(data.get('refundReference') ?? ''),
         reason: String(data.get('reason')),
         items,
       });
@@ -3461,7 +3467,11 @@ export function App() {
                         Cancelar venda
                       </button>
                     ) : s.status === 'CANCELLED' ? (
-                      <p className="cancel-reason">Motivo: {s.cancellationReason}</p>
+                      <p className="cancel-reason">Motivo: {s.cancellationReason}
+                        {s.cancellationRefundMethod && <> · Restituição: {paymentName(s.cancellationRefundMethod)}
+                          {' '}{money(s.cancellationRefund)}
+                          {s.cancellationRefundReference && ` · Ref. ${s.cancellationRefundReference}`}</>}
+                      </p>
                     ) : null}
                   </article>
                 ))}
@@ -3531,7 +3541,7 @@ export function App() {
                     <span>+ Suprimentos <b>{money(snapshot.cashSummary?.supplies ?? '0')}</b></span>
                     <span>− Troco concedido <b>{money(snapshot.cashSummary?.change ?? '0')}</b></span>
                     <span>− Sangrias <b>{money(snapshot.cashSummary?.withdrawals ?? '0')}</b></span>
-                    <span>− Devoluções em dinheiro <b>{money(snapshot.cashSummary?.cashReturns ?? '0')}</b></span>
+                    <span>− Restituições em dinheiro <b>{money(snapshot.cashSummary?.cashReturns ?? '0')}</b></span>
                   </div>
                 </div>}
                 <div className="cash-movements">
@@ -5415,9 +5425,11 @@ export function App() {
                     </select>
                   </label>
                   <Field name="reason" label="Motivo da devolução" minLength={5} />
+                  <Field name="refundReference" label="Referência do estorno externo (PIX/cartão)"
+                    required={false} />
                   <p className="hint">
-                    Em uma troca, registre esta devolução e depois lance o produto substituto como
-                    uma nova venda.
+                    Para PIX ou cartão, faça o estorno fora do PDV antes de registrar e informe a referência.
+                    Em uma troca, registre a devolução e lance o substituto como nova venda.
                   </p>
                 </Form>
               );
@@ -5430,6 +5442,17 @@ export function App() {
                 Os itens retornarão automaticamente ao estoque.
               </p>
               <Field name="reason" label="Motivo do cancelamento" minLength={5} autoFocus />
+              <label>Forma da restituição
+                <select name="refundMethod" defaultValue="CASH">
+                  <option value="CASH">Dinheiro</option><option value="PIX">PIX</option>
+                  <option value="DEBIT">Cartão de débito</option>
+                  <option value="CREDIT">Cartão de crédito</option>
+                </select>
+              </label>
+              <Field name="refundReference" label="Referência do estorno externo (PIX/cartão)"
+                required={false} />
+              <p className="hint">Para PIX ou cartão, faça o estorno fora do PDV antes de cancelar
+                e informe a referência. O cancelamento exige caixa aberto.</p>
             </Form>
           )}
           {dialog === 'discount' && (

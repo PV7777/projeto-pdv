@@ -18,6 +18,12 @@ No cadastro de produtos, a ação **Etiquetas** gera um PDF A4 com até 96 etiqu
 incluindo nome, preço, SKU e código de barras Code 128. Confira alinhamento e leitura com a
 impressora e o leitor usados na loja antes de imprimir em lote.
 
+Cancelamentos exigem caixa aberto, motivo e forma de restituição. O sistema registra o valor
+calculado para restituição, devolve o estoque e inclui restituições em dinheiro na
+conferência do caixa, mesmo quando a venda ocorreu em outro turno. Para PIX ou cartão, o estorno
+é externo: conclua-o e informe a referência da operação antes de registrar o cancelamento ou a devolução.
+Vendas, cancelamentos e devoluções entram na fila local de sincronização em ordem.
+
 O módulo fiscal local também calcula ICMS-ST, FCP, DIFAL, redução de base e campos configuráveis de
 IBS/CBS/Imposto Seletivo, seleciona CFOP interno ou interestadual pela UF do cliente e cria uma fila
 de rascunhos XML. Esses rascunhos não são documentos autorizados. O roteiro de integração está em

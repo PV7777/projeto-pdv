@@ -43,6 +43,9 @@ O cliente de transporte já aceita um endpoint HTTPS, envia um evento por vez co
 idempotência e hash do corpo, e exige recibo com o mesmo `operationId`. O estado da fila aparece
 no centro de implantação. O transporte permanece desligado até existir o serviço central e uma
 credencial própria por instalação; ligar um destino arbitrário poderia expor dados de vendas.
+Além de `SALE_COMPLETED`, a outbox registra `SALE_CANCELLED` e `SALE_RETURNED` na mesma transação
+das alterações locais. A ordem segue a inserção dos eventos, inclusive quando recebem o mesmo
+horário. O serviço central deverá aplicar esses eventos de modo idempotente.
 
 ## Instalação
 
