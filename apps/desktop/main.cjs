@@ -6,6 +6,7 @@ const { spawn } = require('node:child_process');
 const { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } = require('node:crypto');
 const { DatabaseSync, backup } = require('node:sqlite');
 const { createPdvDatabase } = require('./database.cjs');
+const { prepareLocalKeyRecovery, resetLocalTwoFactor } = require('./local-key-recovery.cjs');
 const { labelSheetHtml } = require('./product-labels.cjs');
 const { createCommercialLicenseManager, machineFingerprint } = require('./commercial-license.cjs');
 
@@ -358,10 +359,18 @@ function getAuthenticationKey() {
   const keyPath = path.join(app.getPath('userData'), 'authentication.key');
   if (fs.existsSync(keyPath)) {
     const stored = JSON.parse(fs.readFileSync(keyPath, 'utf8'));
-    const encoded = stored.protected
-      ? safeStorage.decryptString(Buffer.from(stored.value, 'base64'))
-      : stored.value;
-    return Buffer.from(encoded, 'base64');
+    try {
+      const encoded = stored.protected
+        ? safeStorage.decryptString(Buffer.from(stored.value, 'base64'))
+        : stored.value;
+      const key = Buffer.from(encoded, 'base64');
+      if (key.length !== 32) throw new Error('Chave inválida.');
+      return key;
+    } catch {
+      const error = new Error('Não foi possível desbloquear a chave do perfil local.');
+      error.code = 'LOCAL_KEY_UNAVAILABLE';
+      throw error;
+    }
   }
   const key = randomBytes(32);
   const encoded = key.toString('base64');
@@ -1341,9 +1350,41 @@ function registerPdvHandlers() {
   for (const [channel, handler] of Object.entries(handlers)) ipcMain.handle(channel, handler);
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  const originalDataPath = app.getPath('userData');
+  let securityKey;
+  try {
+    securityKey = getAuthenticationKey();
+  } catch (error) {
+    if (error.code !== 'LOCAL_KEY_UNAVAILABLE') throw error;
+    writeDiagnostic('LOCAL_KEY_UNAVAILABLE', error);
+    const choice = dialog.showMessageBoxSync({
+      type: 'warning', title: 'Perfil local indisponível',
+      message: 'Não foi possível abrir a chave de segurança deste perfil.',
+      detail: 'Você pode recuperar o banco e manter o usuário e a senha anteriores. Isso cria cópias de segurança e desativa os códigos de segundo fator antigos. Backups protegidos pela chave antiga ainda dependerão do acesso original do Windows. Também é possível abrir um perfil novo sem alterar o anterior.',
+      buttons: ['Recuperar dados locais', 'Abrir perfil novo', 'Fechar'], defaultId: 2, cancelId: 2,
+    });
+    if (choice === 2) { app.quit(); return; }
+    if (choice === 0) {
+      const recovery = await prepareLocalKeyRecovery(originalDataPath);
+      try {
+        securityKey = getAuthenticationKey();
+        const disabledUsers = resetLocalTwoFactor(recovery.databasePath);
+        writeDiagnostic('LOCAL_KEY_RECOVERED', `Segundo fator desativado para ${disabledUsers} usuário(s).`);
+      } catch (recoveryError) {
+        if (fs.existsSync(recovery.keyPath)) fs.rmSync(recovery.keyPath);
+        fs.renameSync(recovery.keyBackupPath, recovery.keyPath);
+        throw recoveryError;
+      }
+    } else {
+      const recoveryPath = path.join(path.dirname(originalDataPath), 'pdv-platform-recovery');
+      fs.mkdirSync(recoveryPath, { recursive: true });
+      app.setPath('userData', recoveryPath);
+      securityKey = getAuthenticationKey();
+    }
+  }
   databasePath = path.join(app.getPath('userData'), 'pdv.sqlite');
-  pdvDatabase = createPdvDatabase(databasePath, { securityKey: getAuthenticationKey() });
+  pdvDatabase = createPdvDatabase(databasePath, { securityKey });
   licenseManager = createCommercialLicenseManager({
     userDataPath: app.getPath('userData'),
     safeStorage,
@@ -1370,6 +1411,11 @@ app.whenReady().then(() => {
       createMainWindow();
     }
   });
+}).catch((error) => {
+  writeDiagnostic('STARTUP', error);
+  dialog.showErrorBox('Erro ao iniciar o PDV',
+    `O aplicativo não pôde iniciar. Seus dados foram preservados.\n\n${error.message}`);
+  app.quit();
 });
 
 process.on('uncaughtException', (error) => writeDiagnostic('UNCAUGHT_EXCEPTION', error));

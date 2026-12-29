@@ -62,6 +62,12 @@ npm run build:desktop
 
 O arquivo final sera criado na pasta `release`.
 
+Se o Windows não conseguir desbloquear a chave de um perfil local antigo, o aplicativo mostra
+um aviso. É possível recuperar o banco original, mantendo usuários, senhas e vendas; antes disso,
+o programa salva cópias do banco e da chave antiga e desativa o segundo fator anterior. Os backups
+criptografados com a chave antiga ainda dependem da proteção original do Windows. Também é
+possível abrir um perfil novo sem alterar o banco anterior; ele começa sem usuários e vendas.
+
 Para gerar o instalador Windows com atalhos:
 
 ```bash
