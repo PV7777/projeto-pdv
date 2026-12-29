@@ -1276,7 +1276,7 @@ export function App() {
     }
   }, [view, authMode, reports]);
   useEffect(() => {
-    if (view !== 'pos' || authMode !== 'app') return;
+    if (view !== 'pos' || authMode !== 'app' || !can('REPORT_VIEW')) return;
     const to = new Date().toISOString().slice(0, 10);
     const from = new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
     let active = true;
@@ -1284,7 +1284,7 @@ export function App() {
       if (active) setTopProducts([...data.products].sort((a, b) => numberValue(b.quantity) - numberValue(a.quantity)).slice(0, 8));
     }).catch(showError);
     return () => { active = false; };
-  }, [view, authMode, snapshot.recentSales]);
+  }, [view, authMode, currentUser?.role, currentUser?.permissions, snapshot.recentSales]);
 
   function showError(error: unknown) {
     const raw = error instanceof Error ? error.message : String(error);
